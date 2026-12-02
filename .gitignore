@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.obsidian/
+.trash/
+/gateway/data/
+/data/
+*.log
+.DS_Store
+frontend/node_modules/
+frontend/dist/
+platform/target/
+gateway/relay-gateway
+__pycache__/

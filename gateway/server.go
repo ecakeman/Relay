@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -17,13 +15,21 @@ import (
 
 type server struct {
 	cfg     config
-	db      *store
+	db      chatJournal
 	limiter RateLimiter
 }
 
-func newServer(cfg config, db *store, limiter RateLimiter) *server {
+func newServer(cfg config, db chatJournal, limiter RateLimiter) *server {
 	return &server{cfg: cfg, db: db, limiter: limiter}
 }
+
+func (s *server) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.health)
+	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
+	return mux
+}
+
 func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	if err := s.limiter.Ping(r.Context()); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "DOWN", "redis": "unavailable"})
@@ -31,204 +37,130 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "UP", "redis": "up"})
 }
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
-}
-func errorBody(msg string) map[string]any {
-	return map[string]any{"error": map[string]string{"message": msg, "type": "relay_error"}}
-}
-func problem(w http.ResponseWriter, code int, msg string) { writeJSON(w, code, errorBody(msg)) }
-func (s *server) handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", s.health)
-	mux.HandleFunc("POST /v1/chat/completions", s.chat)
-	return mux
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		slog.Debug("client JSON write failed", "error", err)
+	}
 }
 
-func (s *server) chat(w http.ResponseWriter, r *http.Request) {
+type gatewayError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+}
+
+type gatewayErrorResponse struct {
+	Error gatewayError `json:"error"`
+}
+
+func errorBody(msg string) gatewayErrorResponse {
+	return gatewayErrorResponse{Error: gatewayError{Message: msg, Type: "relay_error"}}
+}
+
+func problem(w http.ResponseWriter, code int, msg string) { writeJSON(w, code, errorBody(msg)) }
+
+type chatRequest struct {
+	input chatInput
+	body  []byte
+	err   error
+}
+
+func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now().UTC()
 	id := uuid.NewString()
 	w.Header().Set("X-Request-ID", id)
 	scheme, key, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" || strings.ContainsAny(key, " \t\r\n") {
-		problem(w, 401, "invalid API key")
+		problem(w, http.StatusUnauthorized, "invalid API key")
 		return
 	}
-	var in chatInput
-	body, readErr := limited(r.Body, 4<<20)
-	var parseErr error
-	if readErr == nil {
-		parseErr = json.Unmarshal(body, &in)
+	var req chatRequest
+	req.body, req.err = limited(r.Body, 4<<20)
+	if req.err == nil {
+		req.err = json.Unmarshal(req.body, &req.input)
 	}
-	identity, enabled, err := s.db.authorize(key, in.Model)
+	keyState, modelEnabled, err := s.db.authorize(key, req.input.Model)
 	if err != nil {
-		problem(w, 503, "gateway state unavailable")
+		slog.Error("gateway authorization read failed", "requestId", id, "error", err)
+		problem(w, http.StatusServiceUnavailable, "gateway state unavailable")
 		return
 	}
-	if identity.KeyID == 0 {
-		problem(w, 401, "invalid API key")
+	if keyState.KeyID == 0 {
+		problem(w, http.StatusUnauthorized, "invalid API key")
 		return
 	}
-	requested := in.Model
-	if !identifier.MatchString(requested) {
-		requested = ""
+	alias := req.input.Model
+	if !identifier.MatchString(alias) {
+		alias = ""
 	}
-	rec := record{RequestID: id, KeyID: identity.KeyID, UserID: identity.UserID, ProjectID: identity.ProjectID, Model: requested, Started: start, Attempts: []attempt{}, usage: usage{Source: "MISSING"}}
+	rec := record{RequestID: id, Started: start, UserID: keyState.UserID, KeyID: keyState.KeyID,
+		ProjectID: keyState.ProjectID, Model: alias, Attempts: []attempt{}, usage: usage{Source: "MISSING"}}
 	if err := s.db.pending(&rec); err != nil {
-		problem(w, 503, "usage journal unavailable")
+		slog.Error("usage journal open failed", "requestId", id, "error", err)
+		problem(w, http.StatusServiceUnavailable, journalUnavailable)
 		return
 	}
-	respondError := func(code int, msg string) {
-		rec.complete("FAILED", code, msg)
-		if err := s.db.finish(&rec); err != nil {
-			problem(w, 503, "usage journal unavailable")
-			return
+	reply := chatReply{writer: w, controller: http.NewResponseController(w)}
+	if req.input.Stream {
+		defer reply.controller.SetWriteDeadline(time.Time{})
+	}
+	o := s.runChat(r.Context(), &rec, keyState, modelEnabled, req, &reply)
+	if req.input.Stream {
+		// Allow the timeout or journal failure to be reported after the provider deadline.
+		_ = reply.controller.SetWriteDeadline(time.Now().Add(time.Second))
+	}
+	if err := reply.finish(&rec, o, req.input.Stream); err != nil {
+		slog.Warn("client response write failed", "requestId", id, "error", err)
+	}
+}
+
+type chatReply struct {
+	writer     http.ResponseWriter
+	controller *http.ResponseController
+	started    bool
+}
+
+func (r *chatReply) emit(frame json.RawMessage) error {
+	if !r.started {
+		h := r.writer.Header()
+		h.Set("Content-Type", "text/event-stream")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("X-Accel-Buffering", "no")
+		r.started = true
+	}
+	if _, err := fmt.Fprintf(r.writer, "data: %s\n\n", frame); err != nil {
+		return err
+	}
+	return r.controller.Flush()
+}
+
+func (r *chatReply) finish(rec *record, o outcome, stream bool) error {
+	if rec.Status != "SUCCESS" {
+		if rec.Error == nil {
+			return errors.New("request failed without a reason")
 		}
-		problem(w, code, msg)
-	}
-	if !identity.Enabled {
-		respondError(401, "API key disabled")
-		return
-	}
-	if readErr != nil {
-		respondError(413, "unable to read chat request within size limit")
-		return
-	}
-	if parseErr != nil || requested == "" || len(in.Messages) == 0 {
-		respondError(400, "model and nonempty messages are required")
-		return
-	}
-	if !enabled {
-		respondError(403, "model is not enabled")
-		return
-	}
-	decision, err := s.limiter.Allow(r.Context(), identity.KeyID)
-	if err != nil {
-		rec.RejectionReason = "RATE_LIMIT_UNAVAILABLE"
-		respondError(503, "rate limit service unavailable")
-		return
-	}
-	if !decision.Allowed {
-		retry := (decision.RetryAfter + time.Second - 1) / time.Second
-		w.Header().Set("Retry-After", strconv.FormatInt(int64(retry), 10))
-		respondError(429, "request rate limit exceeded")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
-	defer cancel()
-	controller := http.NewResponseController(w)
-	if deadline, ok := ctx.Deadline(); ok && in.Stream {
-		_ = controller.SetWriteDeadline(deadline)
-		defer controller.SetWriteDeadline(time.Time{})
-	}
-	var streaming bool
-	emit := func(b json.RawMessage) error {
-		if !streaming {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("X-Accel-Buffering", "no")
-			streaming = true
-		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-			return err
-		}
-		return controller.Flush()
-	}
-	last := outcome{code: 503, message: "no enabled channel for model", usage: usage{Source: "MISSING"}}
-	for _, rt := range s.cfg.Routes[in.Model] {
-		ch := s.cfg.Providers[rt.Provider]
-		if rt.Disabled || ch == nil {
-			continue
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		rec.Provider, rec.UpstreamModel = rt.Provider, rt.Model
-		rec.Attempts = append(rec.Attempts, attempt{Provider: rt.Provider, Model: rt.Model, Started: time.Now().UTC(), usage: usage{Source: "MISSING"}})
-		if err := s.db.pending(&rec); err != nil {
-			last = outcome{code: 503, message: "usage journal unavailable", usage: usage{Source: "MISSING"}}
-			break
-		}
-		var lastCheckpoint time.Time
-		checkpoint := func(snapshot usage, model string, terminal bool) error {
-			if !terminal && time.Since(lastCheckpoint) < time.Second {
-				return nil
-			}
-			if snapshot.Source == "MISSING" && snapshot.Cost == nil {
-				return nil
-			}
-			// Recovery cannot know whether a later frame increased the total.
-			snapshot.Source = "PARTIAL"
-			rec.usage, rec.UpstreamModel = snapshot, model
-			a := &rec.Attempts[len(rec.Attempts)-1]
-			a.usage, a.Model = snapshot, model
-			if err := s.db.pending(&rec); err != nil {
+		body := errorBody(*rec.Error)
+		if r.started {
+			frame, err := json.Marshal(body)
+			if err != nil {
 				return err
 			}
-			lastCheckpoint = time.Now()
-			return nil
+			return r.emit(frame)
 		}
-		last = ch.call(ctx, rt, in, body, streamCallbacks{emit: emit, checkpoint: checkpoint})
-		_, code, msg := classify(ctx, last)
-		ended := time.Now().UTC()
-		a := &rec.Attempts[len(rec.Attempts)-1]
-		a.Ended = &ended
-		a.Code = code
-		a.usage = last.usage
-		a.Model = last.model
-		if msg != "" {
-			a.Error = &msg
+		if o.retryAfter > 0 && rec.Code == http.StatusTooManyRequests {
+			seconds := (o.retryAfter + time.Second - 1) / time.Second
+			r.writer.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
 		}
-		rec.UpstreamModel = last.model
-		if !last.retry || streaming || ctx.Err() != nil {
-			break
-		}
+		r.writer.Header().Set("Content-Type", "application/json")
+		r.writer.WriteHeader(rec.Code)
+		return json.NewEncoder(r.writer).Encode(body)
 	}
-	status, code, msg := classify(ctx, last)
-	rec.usage = last.usage
-	wireCode := code
-	if streaming {
-		wireCode = 200
+	if stream {
+		return r.emit([]byte("[DONE]"))
 	}
-	rec.complete(status, wireCode, msg)
-	if err := s.db.finish(&rec); err != nil {
-		slog.Error("usage commit failed", "requestId", id)
-		if !streaming {
-			problem(w, 503, "usage journal unavailable")
-		}
-		return
-	}
-	if status != "SUCCESS" {
-		if streaming {
-			payload, _ := json.Marshal(errorBody(msg))
-			_ = emit(payload)
-		} else {
-			problem(w, code, msg)
-		}
-		return
-	}
-	if in.Stream {
-		if !streaming {
-			w.Header().Set("Content-Type", "text/event-stream")
-		}
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		_ = http.NewResponseController(w).Flush()
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(last.response)
-}
-func classify(ctx context.Context, o outcome) (string, int, string) {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return "TIMEOUT", 504, "upstream request timed out"
-	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return "CANCELLED", 499, "client disconnected"
-	}
-	if o.code == 200 {
-		return "SUCCESS", 200, ""
-	}
-	return "FAILED", o.code, o.message
+	r.writer.Header().Set("Content-Type", "application/json")
+	_, err := r.writer.Write(o.response)
+	return err
 }

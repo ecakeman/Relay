@@ -34,11 +34,12 @@ type channel struct {
 }
 type outcome struct {
 	usage
-	model    string
-	response json.RawMessage
-	code     int
-	message  string
-	retry    bool
+	model      string
+	response   json.RawMessage
+	code       int
+	message    string
+	retry      bool
+	retryAfter time.Duration
 }
 type emitFunc func(json.RawMessage) error
 type streamCallbacks struct {
@@ -126,10 +127,13 @@ func (u *usage) observe(w *wireUsage, protocol string) {
 		u.Source = "MISSING"
 	}
 }
+
+var errSizeLimit = errors.New("exceeds size limit")
+
 func limited(reader io.Reader, max int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(reader, max+1))
 	if int64(len(b)) > max {
-		return nil, errors.New("response exceeds size limit")
+		return nil, errSizeLimit
 	}
 	return b, err
 }
@@ -221,14 +225,16 @@ func (ch *channel) call(parent context.Context, route route, in chatInput, data 
 			o.code = 502
 		}
 		o.message = fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode)
-		b, _ := limited(resp.Body, 1<<20)
+		b, readErr := limited(resp.Body, 1<<20)
 		var body struct {
 			Usage *wireUsage `json:"usage"`
 		}
 		if json.Unmarshal(b, &body) == nil {
 			o.observe(body.Usage, ch.name)
 		}
-		o.retry = (resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500) && o.Source == "MISSING"
+		// A truncated error can hide metering, and an explicit cost is evidence
+		// of handling even when the upstream omits token counts.
+		o.retry = (resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500) && readErr == nil && o.Source == "MISSING" && o.Cost == nil
 		return o
 	}
 	if in.Stream {
@@ -372,7 +378,8 @@ func (ch *channel) stream(ctx *schemas.BifrostContext, body io.Reader, in chatIn
 			// Usage-only OpenAI frames and Anthropic message_delta carry trailing totals.
 			terminalUsage := finished || (ch.name == "openai" && len(wire.Choices) == 0) || wire.Type == "message_delta"
 			if err := sink.checkpoint(o.usage, o.model, terminalUsage); err != nil {
-				failed("usage journal unavailable")
+				failed(journalUnavailable)
+				o.code = http.StatusServiceUnavailable
 				return
 			}
 		}

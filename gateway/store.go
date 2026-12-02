@@ -98,10 +98,15 @@ func openStore(path string) (*store, error) {
 			if err := json.Unmarshal(value, &r); err != nil {
 				return err
 			}
-			r.complete("FAILED", 502, "gateway restarted before completion")
+			// A final journal write may have failed after an upstream response.
+			// Its saved terminal checkpoint already carries the true evidence.
+			if r.Status == "" || r.Ended.IsZero() {
+				r.complete("FAILED", 502, "gateway restarted before completion")
+			}
 			if n := len(r.Attempts); n > 0 && r.Attempts[n-1].Ended == nil {
 				r.Attempts[n-1].Error = r.Error
 				r.Attempts[n-1].Ended = &r.Ended
+				r.Attempts[n-1].Code = 502
 			}
 			if err := appendRecord(tx, &r); err != nil {
 				return err
@@ -217,7 +222,23 @@ func (r *record) complete(status string, code int, message string) {
 	}
 }
 func (s *store) pending(r *record) error {
-	return s.db.Update(func(tx *bolt.Tx) error { return putJSON(tx.Bucket([]byte("pending")), []byte(r.RequestID), r) })
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b, key := tx.Bucket([]byte("pending")), []byte(r.RequestID)
+		if b.Get(key) != nil {
+			return errors.New("request is already pending")
+		}
+		return putJSON(b, key, r)
+	})
+}
+
+func (s *store) checkpoint(r *record) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b, key := tx.Bucket([]byte("pending")), []byte(r.RequestID)
+		if b.Get(key) == nil {
+			return errors.New("request is not pending")
+		}
+		return putJSON(b, key, r)
+	})
 }
 func appendRecord(tx *bolt.Tx, r *record) error {
 	b := tx.Bucket([]byte("usage"))

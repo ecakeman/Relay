@@ -8,37 +8,28 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
 )
 
 type server struct {
-	cfg    config
-	db     *store
-	mu     sync.Mutex
-	rates  map[int64]int
-	minute int64
+	cfg     config
+	db      *store
+	limiter RateLimiter
 }
 
-func newServer(cfg config, db *store) *server {
-	return &server{cfg: cfg, db: db, rates: make(map[int64]int)}
+func newServer(cfg config, db *store, limiter RateLimiter) *server {
+	return &server{cfg: cfg, db: db, limiter: limiter}
 }
-func (s *server) permitted(id int64) bool {
-	minute := time.Now().Unix() / 60
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.minute != minute {
-		clear(s.rates)
-		s.minute = minute
+func (s *server) health(w http.ResponseWriter, r *http.Request) {
+	if err := s.limiter.Ping(r.Context()); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "DOWN", "redis": "unavailable"})
+		return
 	}
-	if s.rates[id] >= s.cfg.Rate {
-		return false
-	}
-	s.rates[id]++
-	return true
+	writeJSON(w, http.StatusOK, map[string]string{"status": "UP", "redis": "up"})
 }
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -51,7 +42,7 @@ func errorBody(msg string) map[string]any {
 func problem(w http.ResponseWriter, code int, msg string) { writeJSON(w, code, errorBody(msg)) }
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "UP"}) })
+	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("POST /v1/chat/completions", s.chat)
 	return mux
 }
@@ -113,7 +104,15 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		respondError(403, "model is not enabled")
 		return
 	}
-	if !s.permitted(identity.KeyID) {
+	decision, err := s.limiter.Allow(r.Context(), identity.KeyID)
+	if err != nil {
+		rec.RejectionReason = "RATE_LIMIT_UNAVAILABLE"
+		respondError(503, "rate limit service unavailable")
+		return
+	}
+	if !decision.Allowed {
+		retry := (decision.RetryAfter + time.Second - 1) / time.Second
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(retry), 10))
 		respondError(429, "request rate limit exceeded")
 		return
 	}

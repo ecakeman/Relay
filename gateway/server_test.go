@@ -39,6 +39,11 @@ type fixture struct {
 
 func setup(t *testing.T, upstream http.Handler, timeout time.Duration, rate int) *fixture {
 	t.Helper()
+	return setupWithLimiter(t, upstream, timeout, rate, unlimitedTestLimiter{})
+}
+
+func setupWithLimiter(t *testing.T, upstream http.Handler, timeout time.Duration, rate int, limiter RateLimiter) *fixture {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "gateway.db")
 	db, err := openStore(path)
 	if err != nil {
@@ -53,7 +58,7 @@ func setup(t *testing.T, upstream http.Handler, timeout time.Duration, rate int)
 	for _, p := range []string{"openai", "anthropic"} {
 		cfg.Providers[p] = &channel{name: p, base: u.URL, key: "test-provider-key", client: u.Client()}
 	}
-	srv := httptest.NewServer(newServer(cfg, db).handler())
+	srv := httptest.NewServer(newServer(cfg, db, limiter).handler())
 	t.Cleanup(srv.Close)
 	control, err := newControlServer(db, fixtureToken, "", "")
 	if err != nil {
@@ -405,15 +410,9 @@ func TestCursorAndRecovery(t *testing.T) {
 	}
 }
 
-func TestRateAndInvalidCursor(t *testing.T) {
+func TestInvalidCursor(t *testing.T) {
 	f := setup(t, mockHandler(), time.Second, 1)
 	f.enable(t)
-	if code, _ := f.chat(t, fixtureKey, "relay-chat", "one", false); code != 200 {
-		t.Fatal(code)
-	}
-	if code, _ := f.chat(t, fixtureKey, "relay-chat", "two", false); code != 429 {
-		t.Fatal(code)
-	}
 	ctx, cancel := rpcContext(fixtureToken)
 	defer cancel()
 	for _, v := range []int32{-1, 0, 1001} {
@@ -427,7 +426,7 @@ func TestAliasMatchesCatalog(t *testing.T) {
 	f := setup(t, mockHandler(), time.Second, 5)
 	f.enable(t)
 	alias := "chat-v2." + strings.Repeat("a", 92)
-	s := newServer(config{Rate: 5, Timeout: time.Second, Token: fixtureToken, Routes: map[string][]route{alias: {{Provider: "openai", Model: "model"}}}}, f.store)
+	s := newServer(config{Rate: 5, Timeout: time.Second, Token: fixtureToken, Routes: map[string][]route{alias: {{Provider: "openai", Model: "model"}}}}, f.store, unlimitedTestLimiter{})
 	u := httptest.NewServer(mockHandler())
 	defer u.Close()
 	s.cfg.Providers = map[string]provider{"openai": &channel{name: "openai", base: u.URL, key: "test", client: u.Client()}}

@@ -26,11 +26,13 @@ type route struct {
 	Disabled bool   `json:"disabled,omitempty"`
 }
 type config struct {
-	Token     string
-	Routes    map[string][]route
-	Providers map[string]provider
-	Timeout   time.Duration
-	Rate      int
+	Token        string
+	Routes       map[string][]route
+	Providers    map[string]provider
+	Timeout      time.Duration
+	Rate         int
+	RedisAddr    string
+	RedisTimeout time.Duration
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
@@ -55,6 +57,14 @@ func loadConfig() (config, error) {
 	c.Rate, err = strconv.Atoi(env("GATEWAY_RATE_PER_MINUTE", "120"))
 	if err != nil || c.Rate < 1 {
 		return c, errors.New("invalid GATEWAY_RATE_PER_MINUTE")
+	}
+	c.RedisAddr = env("GATEWAY_REDIS_ADDR", "127.0.0.1:6379")
+	if _, _, err := net.SplitHostPort(c.RedisAddr); err != nil {
+		return c, errors.New("invalid GATEWAY_REDIS_ADDR")
+	}
+	c.RedisTimeout, err = time.ParseDuration(env("GATEWAY_REDIS_TIMEOUT", "500ms"))
+	if err != nil || c.RedisTimeout <= 0 {
+		return c, errors.New("invalid GATEWAY_REDIS_TIMEOUT")
 	}
 	allowPrivate, err := strconv.ParseBool(env("GATEWAY_ALLOW_PRIVATE_UPSTREAM", "false"))
 	if err != nil {
@@ -151,7 +161,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	return serveListeners(ctx, env("GATEWAY_ADDR", ":8081"), newServer(cfg, db).handler(), env("GATEWAY_GRPC_ADDR", ":9090"), control)
+	limiter := newRedisRateLimiter(cfg.RedisAddr, cfg.Rate, cfg.RedisTimeout)
+	defer limiter.client.Close()
+	return serveListeners(ctx, env("GATEWAY_ADDR", ":8081"), newServer(cfg, db, limiter).handler(), env("GATEWAY_GRPC_ADDR", ":9090"), control)
 }
 
 func serveListeners(ctx context.Context, httpAddr string, handler http.Handler, grpcAddr string, control *grpc.Server) error {

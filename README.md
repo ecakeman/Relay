@@ -1,0 +1,97 @@
+# Relay
+
+Relay 是面向个人开发者的 AI API 与虚拟 Credits 计费平台。开发者注册、创建 API Key 后，可以通过同一接口调用 OpenAI Compatible 或 Anthropic Messages 上游。控制台可以按请求 ID 查到上游尝试、输入和输出 Token、当时生效的价格、消费金额和账户流水。
+
+[项目文档](docs/Relay/Relay%20项目索引.md) · [架构与故障恢复](docs/Relay/架构与故障恢复.md) · [数据模型与计费](docs/Relay/数据模型与计费.md) · [验收记录与截图](docs/Relay/验收记录.md)
+
+## 本地启动
+
+需要 Docker Engine 或 Docker Desktop、Docker Compose v2 和 Python 3。以下命令在含 `compose.yaml` 的目录运行，Windows 可在项目所在的 WSL 终端执行。首次构建需要联网下载镜像和依赖。
+
+```bash
+python3 scripts/init_env.py
+docker compose up -d --build --wait
+docker compose ps
+```
+
+打开 [Relay 控制台](http://127.0.0.1:18740)。个人用户可直接注册。管理员邮箱与初始密码分别位于项目私有 `.env` 的 `ADMIN_EMAIL`、`ADMIN_PASSWORD`。初始化脚本生成随机凭证，重复执行会保留现有文件。管理员在空库的第一次启动时创建。
+
+默认启动前端、Java 平台、Go 网关、PostgreSQL 16、Kafka 3.9.1 KRaft 和本地双协议 Mock Provider。只有前端的回环端口 `18740` 对宿主机开放，Nginx 将 `/api/` 转发给 Java、`/v1/` 转发给 Go。网关调用记录、业务数据库和 Kafka 各有一个命名卷。修改 `.env` 中的 `RELAY_PORT` 可更换本地端口。
+
+```bash
+docker compose stop                   # 暂停，保留容器与数据
+docker compose up -d --wait           # 再次启动
+docker compose logs --tail=80 platform gateway
+docker compose down                   # 移除该部署的容器，保留命名卷
+```
+
+## 核对第一笔消费
+
+1. 注册并登录，在「API Keys」创建一把密钥，保存仅在创建窗口出现的完整值。等列表显示「已同步」。在「可用模型」能看到 `relay-chat` 和 `relay-messages`。
+2. 在 Bash 中运行下列命令，按提示输入密钥。接口返回 `X-Request-ID` 和包含 Token 数的 JSON。读取密钥时终端关闭回显。
+
+   ```bash
+   read -rsp 'Relay API Key: ' RELAY_KEY && printf '\n'
+   curl -si http://127.0.0.1:18740/v1/chat/completions \
+     -H "Authorization: Bearer $RELAY_KEY" -H 'Content-Type: application/json' \
+     -d '{"model":"relay-chat","messages":[{"role":"user","content":"ping"}]}'
+   ```
+
+3. 用响应中的请求 ID 查询「调用记录」和「消费明细」。初始配置下，Mock 返回 `Echo: ping`，按 Unicode 字符计数，输入 4、输出 10。每千 Token 的输入价为 1、输出价为 2，本次扣 `(4 × 1 + 10 × 2) / 1000 = 0.024000 Credits`。新账户从 `100.000000` 变为 `99.976000`。月账单按 UTC 月份汇总，采集和两个消费者异步执行。
+4. 下面的请求经过不同的上游协议，验证流式输出、用量尾帧和 `[DONE]`。零用量、缺失用量和失败切换可用后文的自动验收命令复现。
+
+   ```bash
+   curl -sS -N http://127.0.0.1:18740/v1/chat/completions \
+     -H "Authorization: Bearer $RELAY_KEY" -H 'Content-Type: application/json' \
+     -d '{"model":"relay-messages","messages":[{"role":"user","content":"ping"}],"stream":true,"stream_options":{"include_usage":true}}'
+   unset RELAY_KEY
+   ```
+
+管理员从「用户与额度」按用户调整 Credits 并填写原因，从「模型与定价」发布新价格。「平台流水」「操作审计」「采集与消息」分别提供余额变化、操作人和 Kafka 消费进度。
+
+## 实现边界
+
+| 部件 | 实现与职责 |
+| --- | --- |
+| `gateway/` | Go，选择性使用 Bifrost Core `v1.17.0` 的协议转换与 SSE 解析。网关本地验证密钥哈希，按别名选择有序渠道，控制超时、取消、回退和每 Key 速率。bbolt 保存归属明确的原始请求和上游尝试，按完成顺序提供稳定游标。 |
+| `platform/` | Java 21、Spring Boot 3、MVC、Security、MyBatis-Plus、Flyway。模块化单体管理用户、Key、目录、历史价格、虚拟账户、结算、统计与审计。PostgreSQL 保存业务事实，Java 与 Go 通过内部 HTTP 协作。 |
+| `frontend/` | Vue 3、TypeScript、Element Plus 和 Nginx。个人与管理员共用控制台，服务端执行授权与计算。 |
+| 消息链路 | Java 采集 Go 日志，在一个事务内写入 Inbox、Outbox 和游标。Kafka 的 `gateway-usage-events` 主题驱动计费与统计两个消费组。每组在数据库写入成功后确认 offset。 |
+
+每笔调用按**开始时刻**的历史销售价计算，完整实报用量按分项合计后舍入到六位小数。消费、账户余额和快照在同一事务中更新。已发生的消费可使虚拟余额为负。明确的实报零或有证据的派发前拒绝记为零消费。已尝试上游但计量缺失、估算或不完整时保留待核对状态。多次回退和消息重放都以同一逻辑请求 ID 核账。账户使用虚拟 Credits，由管理员手动调整。
+
+当前部署为单台主机。网关独占一个 bbolt 日志卷，Kafka 为单节点、三个分区、单副本，主题保留七天。Java 与 Go 断联时，网关会暂时沿用最后同步的 Key 和模型状态。跨机器高可用和公网 TLS 需要另行部署。
+
+## 接入真实上游
+
+在私有 `.env` 填写 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`，或对应的 `ANTHROPIC_*`。基础地址填服务根地址，例如 `https://api.openai.com` 或 `https://api.anthropic.com`，网关会追加协议路径。清空未使用供应商的 Key 即可禁用该供应商。公网 HTTPS 上游使用 `GATEWAY_ALLOW_PRIVATE_UPSTREAM=false`。默认本机演示需要 `true` 以连接 Compose 内的 `mock`。
+
+`GATEWAY_ROUTES` 可覆盖完整路由表。JSON 键是控制台中的网关别名，数组顺序即优先级，每项由 `provider`、`model` 及可选的 `disabled` 组成。例如仅使用一个 OpenAI Compatible 渠道时，可在 `.env` 配置以下值，并在控制台下架未提供的模型。
+
+```dotenv
+GATEWAY_ROUTES='{"relay-chat":[{"provider":"openai","model":"my-upstream-model"}]}'
+```
+
+修改路由或上游凭证后执行 `docker compose up -d --wait gateway`。新增模型同时需要在管理员目录中登记对应的网关别名和销售价。默认的 `relay-chat` 优先 OpenAI，`relay-messages` 优先 Anthropic。自动验收脚本针对本地 Mock 配置。
+
+## 复跑验收
+
+| 验收 | 运行方式 |
+| --- | --- |
+| Go 网关、双协议、取消、超时、并发、持久化与崩溃恢复 | 在 `gateway/` 使用 Go 1.27.4，运行 `go test -race -count=1 ./...` 和 `go vet ./...`。 |
+| Java 业务与真实中间件 | 在 `platform/` 使用 Java 21、Maven 3.9 和可用的 Docker，运行 `mvn test`。Testcontainers 创建独立的 PostgreSQL、Kafka。 |
+| HTTP 端到端 | 启动默认 Compose 后，在根目录运行 `python3 -B scripts/e2e.py`。生成独立测试用户，核对用量、流水、账单、数据隔离和重放。 |
+| 故障演练 | 在本机测试部署运行 `python3 -B scripts/e2e.py --recovery`。此命令还会依次短暂停止、恢复该项目的 `platform` 和 `gateway`，验证补采和离线密钥变更。 |
+| 控制台 | 在 `frontend/` 使用 Node.js 22，执行 `npm ci`、`npm run build`。部署启动后执行 `npx playwright install chromium` 和 `npm run test:ui`。可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指向已有 Chromium。 |
+
+部署配置由 [Compose](compose.yaml) 与 [环境变量样例](.env.example) 定义。数据库迁移在 [Flyway 目录](platform/src/main/resources/db/migration/)。Bifrost 的原始许可和第三方声明位于 [网关分发目录](gateway/third_party/bifrost/)。
+
+## 维护项目笔记
+
+项目笔记在 Obsidian Vault 的 **Relay** 文件夹编辑，仓库中保存在 `docs/Relay/`。两处使用相同的 Markdown 相对链接。可以从仓库根目录用以下命令同步改过的笔记和截图，`RELAY_NOTES` 填本机 Vault 中的 Relay 项目文件夹。提交文档改名或删除时，在两处保持同样的名称。
+
+```bash
+RELAY_NOTES='/path/to/Obsidian Vault/Relay'
+rsync -rt --include='/附件/' --include='/附件/*.png' --include='/*.md' --exclude='*' "$RELAY_NOTES/" docs/Relay/
+git status --short -- docs/Relay
+```

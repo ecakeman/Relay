@@ -25,10 +25,10 @@ Relay 使用 Maxim Bifrost 的 `github.com/maximhq/bifrost/core v1.17.0`，固�
 
 - 网关在派发前提交请求 UUID 及每个 attempt。普通响应在记录提交后才返回客户端，正常 SSE 在记录提交后才写 `[DONE]`。每个已归属的禁用 Key、限流或模型未启用拒绝也有记录。完全未知的 bearer 直接返回 401，无法关联到任何平台账户。
 - 流进行时，首次有计量证据就持久化；连续上报的普通进度最多每秒写一次，供应商尾部用量帧及时写入。进程中止后，bbolt 将未完成请求一次性转为 `FAILED`。已保存的输入、输出或成本记 `PARTIAL`；没有观察到证据时记 `MISSING`。恢复不会重新请求上游。外部调用与本地提交之间无法做原子事务，丢失的最新一帧或上游未报告的 Token 仍须对账。
-- bbolt 默认同步提交，游标分配与追加原子完成，`GET /internal/usage` 可以重复读取。持久卷丢失会同时丢失网关日志和游标；恢复应使用同一份网关数据和相应的 Java checkpoint。部署是单写者，一份 bbolt 文件由一个网关进程持有。每 Key 的每分钟计数是进程内限流，重启时重置。
+- bbolt 默认同步提交，游标分配与追加原子完成，gRPC `ReadUsagePage` 可以重复读取。恢复网关卷应核对 Java checkpoint。每份 bbolt 文件由一个网关进程持有；每把 Key 的分钟限额由 Redis 共享，网关重启可接续同一窗口。
 
 ## 核对方法
 
-在仓库 `gateway/` 运行 `go test -race -count=1 ./...` 与 `go vet ./...`。网关测试覆盖普通/SSE 双协议、迟到配置、禁用与轮换、限流、故障切换、断流后取消上游、32 个并发写入和进程重开。中断快照用例在一条流刚报告输入 9、输出 3 时复制已提交的 bbolt 文件，再独立打开；恢复后能从同一请求 ID 查询 `PARTIAL` 证据。仓库 `scripts/e2e.py` 通过真实 HTTP 检查 Kafka 两个消费组、价格快照和账务复算，`--recovery` 另会依次停止、恢复平台和网关。
+在仓库 `gateway/` 运行 `go test -race -count=1 ./...` 与 `go vet ./...`。网关测试覆盖双协议 SSE、配置版本、Key 轮换、限流、流中断与崩溃恢复。中断快照用例在流报告输入 9、输出 3 时复制已提交的 bbolt 文件，再独立打开，按同一请求 ID 查询 `PARTIAL` 证据。`scripts/e2e.py` 通过外部 HTTP 核账；`--recovery` 还会检验平台、网关、Redis 与 RabbitMQ 离线时的处理。
 
 上游原始 `LICENSE` 和 `THIRD_PARTY_NOTICES.md` 随仓库保存在 `gateway/third_party/bifrost/`，运行镜像路径为 `/usr/share/licenses/relay-gateway/bifrost/`。两份文件已与固定标签逐字节核对。Bifrost 本体采用 Apache-2.0，第三方声明列出有关组件的附加许可。[上游许可证](https://github.com/maximhq/bifrost/blob/d4b5f760a48f5213ba183132047eac8c1dbd4f70/LICENSE) · [第三方声明](https://github.com/maximhq/bifrost/blob/d4b5f760a48f5213ba183132047eac8c1dbd4f70/THIRD_PARTY_NOTICES.md)

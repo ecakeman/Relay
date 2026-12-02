@@ -2,7 +2,7 @@
 
 Relay 是面向个人开发者的 AI API 与虚拟 Credits 计费平台。开发者注册、创建 API Key 后，可以通过同一接口调用 OpenAI Compatible 或 Anthropic Messages 上游。控制台可以按请求 ID 查到上游尝试、输入和输出 Token、当时生效的价格、消费金额和账户流水。
 
-[项目文档](docs/Relay/Relay%20项目索引.md) · [架构与故障恢复](docs/Relay/架构与故障恢复.md) · [数据模型与计费](docs/Relay/数据模型与计费.md) · [验收记录与截图](docs/Relay/验收记录.md)
+[项目文档](docs/Relay/Relay%20项目索引.md) · [整改与代码 Review](docs/Relay/整改报告与代码导读.md) · [数据模型与计费](docs/Relay/数据模型与计费.md) · [验收记录与截图](docs/Relay/验收记录.md)
 
 ## 本地启动
 
@@ -14,9 +14,9 @@ docker compose up -d --build --wait
 docker compose ps
 ```
 
-打开 [Relay 控制台](http://127.0.0.1:18740)。个人用户可直接注册。管理员邮箱与初始密码分别位于项目私有 `.env` 的 `ADMIN_EMAIL`、`ADMIN_PASSWORD`。初始化脚本生成随机凭证，重复执行会保留现有文件。管理员在空库的第一次启动时创建。
+打开 [Relay 控制台](http://127.0.0.1:18740)。个人用户可直接注册。管理员邮箱与初始密码分别位于项目私有 `.env` 的 `ADMIN_EMAIL`、`ADMIN_PASSWORD`。初始化脚本生成随机凭据，旧安装只追加缺少的 RabbitMQ 密码。管理员在空库的第一次启动时创建。
 
-默认启动前端、Java 平台、Go 网关、PostgreSQL 16、Kafka 3.9.1 KRaft 和本地双协议 Mock Provider。只有前端的回环端口 `18740` 对宿主机开放，Nginx 将 `/api/` 转发给 Java、`/v1/` 转发给 Go。网关调用记录、业务数据库和 Kafka 各有一个命名卷。修改 `.env` 中的 `RELAY_PORT` 可更换本地端口。
+默认启动前端、Java 平台、Go 网关、PostgreSQL、Redis、RabbitMQ 和双协议 Mock。宿主机只开放前端回环端口 `18740`。Nginx 将 `/api/` 转发给 Java、`/v1/` 转发给 Go。Java 在内部网络通过 `gateway:9090` 调用 gRPC。修改 `.env` 中的 `RELAY_PORT` 可更换本地端口。已有部署切换方法见[本地部署与演示](docs/Relay/本地部署与演示.md)。
 
 ```bash
 docker compose stop                   # 暂停，保留容器与数据
@@ -47,20 +47,21 @@ docker compose down                   # 移除该部署的容器，保留命名�
    unset RELAY_KEY
    ```
 
-管理员从「用户与额度」按用户调整 Credits 并填写原因，从「模型与定价」发布新价格。「平台流水」「操作审计」「采集与消息」分别提供余额变化、操作人和 Kafka 消费进度。
+管理员从「用户与额度」调整 Credits 并填写原因，从「模型与定价」发布新价格。「采集与消息」展示采集游标、Outbox 重试、两个业务队列的可领取消息、死信及最近成功时间。
 
 ## 实现边界
 
 | 部件 | 实现与职责 |
 | --- | --- |
 | `gateway/` | Go，选择性使用 Bifrost Core `v1.17.0` 的协议转换与 SSE 解析。网关本地验证密钥哈希，按别名选择有序渠道，控制超时、取消、回退和每 Key 速率。bbolt 保存归属明确的原始请求和上游尝试，按完成顺序提供稳定游标。 |
-| `platform/` | Java 21、Spring Boot 3、MVC、Security、MyBatis-Plus、Flyway。模块化单体管理用户、Key、目录、历史价格、虚拟账户、结算、统计与审计。PostgreSQL 保存业务事实，Java 与 Go 通过内部 HTTP 协作。 |
+| `platform/` | Java 21、Spring Boot 3 MVC、Security、MyBatis-Plus、JdbcTemplate、Flyway。模块化单体管理用户、Key、目录、历史价格、虚拟账户、结算、统计与审计。PostgreSQL 保存业务事实，通过 [gRPC 契约](proto/relay/gateway/v1/gateway.proto) 同步网关及增量采集。 |
 | `frontend/` | Vue 3、TypeScript、Element Plus 和 Nginx。个人与管理员共用控制台，服务端执行授权与计算。 |
-| 消息链路 | Java 采集 Go 日志，在一个事务内写入 Inbox、Outbox 和游标。Kafka 的 `gateway-usage-events` 主题驱动计费与统计两个消费组。每组在数据库写入成功后确认 offset。 |
+| 共享限流 | Go 在派发前用 Redis 与 Lua 按 Key ID 和分钟计数。超限返回 429。Redis 不可用返回 503，同时保留派发前拒绝证据。 |
+| 消息链路 | Java 将用量事实、Outbox 和游标同事务提交。发布器在数据库事务外等待 RabbitMQ 确认。计费、统计接收各自队列的消息，先提交账务或统计事务，再确认投递。 |
 
 每笔调用按**开始时刻**的历史销售价计算，完整实报用量按分项合计后舍入到六位小数。消费、账户余额和快照在同一事务中更新。已发生的消费可使虚拟余额为负。明确的实报零或有证据的派发前拒绝记为零消费。已尝试上游但计量缺失、估算或不完整时保留待核对状态。多次回退和消息重放都以同一逻辑请求 ID 核账。账户使用虚拟 Credits，由管理员手动调整。
 
-当前部署为单台主机。网关独占一个 bbolt 日志卷，Kafka 为单节点、三个分区、单副本，主题保留七天。Java 与 Go 断联时，网关会暂时沿用最后同步的 Key 和模型状态。跨机器高可用和公网 TLS 需要另行部署。
+当前部署为单台主机。一个网关独占 bbolt 日志卷和一条采集游标。多个限流客户端可以共享 Redis 计数。RabbitMQ 使用单节点 quorum 队列；主机及其磁盘丢失需要从备份恢复。Java 与 Go 断联时，网关沿用最后同步的 Key 和模型状态。公网 TLS、多网关日志汇聚和跨主机容灾需单独部署及验证。
 
 ## 接入真实上游
 
@@ -79,9 +80,9 @@ GATEWAY_ROUTES='{"relay-chat":[{"provider":"openai","model":"my-upstream-model"}
 | 验收 | 运行方式 |
 | --- | --- |
 | Go 网关、双协议、取消、超时、并发、持久化与崩溃恢复 | 在 `gateway/` 使用 Go 1.27.4，运行 `go test -race -count=1 ./...` 和 `go vet ./...`。 |
-| Java 业务与真实中间件 | 在 `platform/` 使用 Java 21、Maven 3.9 和可用的 Docker，运行 `mvn test`。Testcontainers 创建独立的 PostgreSQL、Kafka。 |
+| Java 业务与真实中间件 | 在 `platform/` 使用 Java 21、Maven 3.9 和可用的 Docker，运行 `mvn test`。跨语言用例还需 Go 1.27.4 在 `PATH`，或设置 `RELAY_TEST_GO` 为其绝对路径。Testcontainers 启动独立的 PostgreSQL、RabbitMQ 与契约测试所需依赖。 |
 | HTTP 端到端 | 启动默认 Compose 后，在根目录运行 `python3 -B scripts/e2e.py`。生成独立测试用户，核对用量、流水、账单、数据隔离和重放。 |
-| 故障演练 | 在本机测试部署运行 `python3 -B scripts/e2e.py --recovery`。此命令还会依次短暂停止、恢复该项目的 `platform` 和 `gateway`，验证补采和离线密钥变更。 |
+| 故障演练 | 在本机测试部署运行 `python3 -B scripts/e2e.py --recovery`。该命令还会依次短暂停止、恢复 `platform`、`gateway`、`redis` 和 `rabbitmq`，核验补采、离线密钥变更、503 零扣费、积压恢复与一次入账。 |
 | 控制台 | 在 `frontend/` 使用 Node.js 22，执行 `npm ci`、`npm run build`。部署启动后执行 `npx playwright install chromium` 和 `npm run test:ui`。可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指向已有 Chromium。 |
 
 部署配置由 [Compose](compose.yaml) 与 [环境变量样例](.env.example) 定义。数据库迁移在 [Flyway 目录](platform/src/main/resources/db/migration/)。Bifrost 的原始许可和第三方声明位于 [网关分发目录](gateway/third_party/bifrost/)。

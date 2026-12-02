@@ -1,124 +1,135 @@
 package dev.relay.platform.usage;
 
-import org.apache.kafka.clients.admin.Admin;
-import org.apache.kafka.clients.admin.AdminClientConfig;
-import org.apache.kafka.clients.admin.OffsetSpec;
-import org.apache.kafka.common.TopicPartition;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.stereotype.Service;
 
-import java.time.Duration;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.time.OffsetDateTime;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import java.util.UUID;
 
 @Service
 class UsageHealth {
-    record GroupLag(String groupId, Long lag, String error) {}
+    record QueueState(
+            String queue,
+            Long ready,
+            String deadLetterQueue,
+            Long deadLetterReady,
+            OffsetDateTime lastSuccessAt,
+            String error) {}
+
+    record ConsumerError(
+            String queue,
+            String requestId,
+            String reason,
+            int attempts,
+            OffsetDateTime createdAt,
+            OffsetDateTime recoveredAt) {}
+
+    record PublishError(
+            UUID requestId, int attempts, String reason, OffsetDateTime nextAttemptAt) {}
+
+    record Snapshot(
+            long cursor,
+            OffsetDateTime lastCollectionAt,
+            String lastCollectionError,
+            long pendingOutbox,
+            long failedOutbox,
+            long publishedOutbox,
+            long pendingSettlements,
+            long failedMessages,
+            long quarantinedRecords,
+            List<QueueState> queues,
+            List<ConsumerError> errors,
+            List<PublishError> outboxErrors) {}
 
     private final JdbcTemplate db;
-    private final KafkaAdmin broker;
-    private final String topic;
+    private final RabbitTemplate rabbit;
 
-    UsageHealth(
-            JdbcTemplate db,
-            KafkaAdmin broker,
-            @Value("${relay.usage.topic:gateway-usage-events}") String topic) {
+    UsageHealth(JdbcTemplate db, RabbitTemplate rabbit) {
         this.db = db;
-        this.broker = broker;
-        this.topic = topic;
+        this.rabbit = rabbit;
     }
 
-    Map<String, Object> snapshot() {
-        Map<String, Object> status =
-                new LinkedHashMap<>(
-                        db.queryForMap(
-                                """
-SELECT cursor_value AS cursor,last_collection_at AS "lastCollectionAt",last_error AS "lastCollectionError",
-   (SELECT count(*) FROM usage_outbox WHERE published_at IS NULL) AS "pendingOutbox",
-   (SELECT count(*) FROM usage_outbox WHERE published_at IS NULL AND last_error IS NOT NULL) AS "failedOutbox",
-   (SELECT count(*) FROM usage_outbox WHERE published_at IS NOT NULL) AS "publishedOutbox",
-   (SELECT count(*) FROM usage_events e LEFT JOIN usage_settlements s USING(request_id)
-    WHERE s.status IS NULL OR s.status='NEEDS_REVIEW') AS "pendingSettlements",
-   (SELECT count(*) FROM usage_consumer_errors WHERE recovered_at IS NULL) AS "failedMessages"
+    Snapshot snapshot() {
+        List<QueueState> queues = UsageTopology.QUEUES.stream().map(this::queueState).toList();
+        var errors =
+                db.query(
+                        """
+SELECT queue_name,request_id,reason,attempts,created_at,recovered_at FROM usage_delivery_errors
+ORDER BY last_seen_at DESC LIMIT 50
+""",
+                        (r, n) ->
+                                new ConsumerError(
+                                        r.getString(1),
+                                        r.getString(2),
+                                        r.getString(3),
+                                        r.getInt(4),
+                                        r.getObject(5, OffsetDateTime.class),
+                                        r.getObject(6, OffsetDateTime.class)));
+        var failed =
+                db.query(
+                        """
+SELECT request_id,attempts,last_error,available_at FROM usage_outbox
+WHERE published_at IS NULL AND last_error IS NOT NULL ORDER BY available_at LIMIT 50
+""",
+                        (r, n) ->
+                                new PublishError(
+                                        r.getObject(1, UUID.class),
+                                        r.getInt(2),
+                                        r.getString(3),
+                                        r.getObject(4, OffsetDateTime.class)));
+        return db.queryForObject(
+                """
+SELECT cursor_value,last_collection_at,last_error,
+    (SELECT count(*) FROM usage_outbox WHERE published_at IS NULL),
+    (SELECT count(*) FROM usage_outbox WHERE published_at IS NULL AND last_error IS NOT NULL),
+    (SELECT count(*) FROM usage_outbox WHERE published_at IS NOT NULL),
+    (SELECT count(*) FROM usage_events e LEFT JOIN usage_settlements s USING(request_id)
+     WHERE s.status IS NULL OR s.status='NEEDS_REVIEW'),
+    (SELECT count(*) FROM usage_delivery_errors WHERE recovered_at IS NULL),
+    (SELECT count(*) FROM usage_quarantine)
 FROM collector_checkpoints WHERE source='gateway'
-"""));
-        status.put(
-                "errors",
-                db.queryForList(
-                        """
-SELECT group_id AS "groupId",request_id AS "requestId",topic,partition_id AS partition,message_offset AS "offset",
-    reason,attempts,created_at AS "createdAt",recovered_at AS "recoveredAt"
-FROM usage_consumer_errors ORDER BY last_seen_at DESC LIMIT 50
-"""));
-        status.put(
-                "outboxErrors",
-                db.queryForList(
-                        """
-SELECT request_id AS "requestId",attempts,last_error AS reason,available_at AS "nextAttemptAt"
-FROM usage_outbox WHERE published_at IS NULL AND last_error IS NOT NULL ORDER BY available_at LIMIT 50
-"""));
-        status.put("groups", lag());
-        return status;
+""",
+                (r, n) ->
+                        new Snapshot(
+                                r.getLong(1),
+                                r.getObject(2, OffsetDateTime.class),
+                                r.getString(3),
+                                r.getLong(4),
+                                r.getLong(5),
+                                r.getLong(6),
+                                r.getLong(7),
+                                r.getLong(8),
+                                r.getLong(9),
+                                queues,
+                                errors,
+                                failed));
     }
 
-    private List<GroupLag> lag() {
-        var config = new HashMap<>(broker.getConfigurationProperties());
-        config.put(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 2500);
-        config.put(AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, 2000);
-        List<String> groups = List.of(UsageConsumers.BILLING, UsageConsumers.ANALYTICS);
-        List<GroupLag> result = new ArrayList<>();
-        Admin admin = Admin.create(config);
+    private QueueState queueState(String queue) {
+        String dead = queue + ".dlq";
+        var success =
+                db
+                        .query(
+                                "SELECT last_success_at FROM usage_listener_progress WHERE"
+                                    + " queue_name=?",
+                                (r, n) -> r.getObject(1, OffsetDateTime.class),
+                                queue)
+                        .stream()
+                        .findFirst()
+                        .orElse(null);
+        Long ready = null;
         try {
-            var description =
-                    admin.describeTopics(List.of(topic))
-                            .allTopicNames()
-                            .get(3, TimeUnit.SECONDS)
-                            .get(topic);
-            Map<TopicPartition, OffsetSpec> ends = new HashMap<>();
-            Map<TopicPartition, OffsetSpec> starts = new HashMap<>();
-            for (var part : description.partitions()) {
-                var tp = new TopicPartition(topic, part.partition());
-                ends.put(tp, OffsetSpec.latest());
-                starts.put(tp, OffsetSpec.earliest());
-            }
-            var end = admin.listOffsets(ends).all().get(3, TimeUnit.SECONDS);
-            var start = admin.listOffsets(starts).all().get(3, TimeUnit.SECONDS);
-            for (String group : groups) {
-                try {
-                    var commits =
-                            admin.listConsumerGroupOffsets(group)
-                                    .partitionsToOffsetAndMetadata()
-                                    .get(3, TimeUnit.SECONDS);
-                    long lag = 0;
-                    for (var tp : ends.keySet()) {
-                        long offset =
-                                commits.containsKey(tp)
-                                        ? commits.get(tp).offset()
-                                        : start.get(tp).offset();
-                        lag +=
-                                Math.max(
-                                        0L,
-                                        end.get(tp).offset()
-                                                - Math.max(start.get(tp).offset(), offset));
-                    }
-                    result.add(new GroupLag(group, lag, null));
-                } catch (Exception ex) {
-                    result.add(new GroupLag(group, null, UsagePipeline.reason(ex)));
-                }
-            }
-        } catch (Exception ex) {
-            return groups.stream()
-                    .map(g -> new GroupLag(g, null, UsagePipeline.reason(ex)))
-                    .toList();
-        } finally {
-            admin.close(Duration.ofMillis(300));
+            ready =
+                    rabbit.execute(
+                            channel -> (long) channel.queueDeclarePassive(queue).getMessageCount());
+            Long deadReady =
+                    rabbit.execute(
+                            channel -> (long) channel.queueDeclarePassive(dead).getMessageCount());
+            return new QueueState(queue, ready, dead, deadReady, success, null);
+        } catch (RuntimeException ex) {
+            return new QueueState(queue, ready, dead, null, success, UsagePipeline.reason(ex));
         }
-        return result;
     }
 }

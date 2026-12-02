@@ -1,12 +1,18 @@
 package dev.relay.platform.usage;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.protobuf.Timestamp;
+
+import dev.relay.gateway.v1.UsageRecord;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 record UsageEvent(
         long cursor,
         UUID requestId,
@@ -24,24 +30,73 @@ record UsageEvent(
         Long outputTokens,
         Long totalTokens,
         String usageStatus,
+        String rejectionReason,
         BigDecimal upstreamCost,
         long durationMs,
         String error,
         JsonNode attempts) {
 
-    static UsageEvent read(JsonNode raw, ObjectMapper mapper) {
+    static UsageEvent read(UsageRecord item, JsonNode raw, ObjectMapper mapper) {
         UsageEvent e = mapper.convertValue(raw, UsageEvent.class);
         if (e == null
-                || e.cursor <= 0
                 || e.requestId == null
-                || e.startedAt == null
-                || e.endedAt == null
-                || e.status == null
-                || e.usageStatus == null) {
+                || !e.requestId.toString().equals(item.getRequestId())
+                || item.getCursor() != e.cursor
+                || !raw.path("cursor").isIntegralNumber()
+                || !item.hasStartedAt()
+                || !item.hasEndedAt()
+                || !item.hasMetering()
+                || item.getStatus().isBlank()
+                || item.getMetering().getUsageStatus().isBlank()) {
             throw new IllegalArgumentException(
-                    "Gateway record is missing identification, timestamps or status");
+                    "Missing or inconsistent gateway identity, timestamp or status");
         }
+        var meter = item.getMetering();
+        if (item.getUserId() != e.userId
+                || item.getKeyId() != e.keyId
+                || !item.getProjectId().equals(e.projectId)
+                || !item.getModel().equals(e.model)
+                || !item.getProvider().equals(e.provider)
+                || !item.getUpstreamModel().equals(e.upstreamModel)
+                || !item.getStatus().equals(e.status)
+                || item.getHttpStatus() != e.httpStatus
+                || item.getDurationMs() != e.durationMs
+                || !instant(item.getStartedAt()).equals(e.startedAt)
+                || !instant(item.getEndedAt()).equals(e.endedAt)
+                || !meter.getUsageStatus().equals(e.usageStatus)
+                || !Objects.equals(
+                        meter.hasInputTokens() ? meter.getInputTokens() : null, e.inputTokens)
+                || !Objects.equals(
+                        meter.hasOutputTokens() ? meter.getOutputTokens() : null, e.outputTokens)
+                || !Objects.equals(
+                        meter.hasTotalTokens() ? meter.getTotalTokens() : null, e.totalTokens)
+                || !Objects.equals(
+                        item.hasRejectionReason() ? item.getRejectionReason() : null,
+                        e.rejectionReason)
+                || (e.attempts != null && !e.attempts.isNull() && !e.attempts.isArray())
+                || (e.attempts == null ? 0 : e.attempts.size()) != item.getAttemptsCount()) {
+            throw new IllegalArgumentException("Typed gateway facts differ from journal evidence");
+        }
+        if (meter.hasUpstreamCost() != (e.upstreamCost != null)
+                || (meter.hasUpstreamCost()
+                        && new BigDecimal(meter.getUpstreamCost()).compareTo(e.upstreamCost) != 0))
+            throw new IllegalArgumentException("Typed upstream cost differs from journal evidence");
+        e.meteringStatus(); // Unrecognized evidence cannot advance into the billable inbox.
         return e;
+    }
+
+    private static Instant instant(Timestamp timestamp) {
+        return Instant.ofEpochSecond(timestamp.getSeconds(), timestamp.getNanos());
+    }
+
+    static String canonicalRequestId(String value) {
+        if (value == null || value.length() != 36) return null;
+        try {
+            String canonical = UUID.fromString(value).toString();
+            return canonical.equals(value) ? canonical : null;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
     }
 
     String meteringStatus() {

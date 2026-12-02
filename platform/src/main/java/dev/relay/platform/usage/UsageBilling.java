@@ -43,30 +43,10 @@ class UsageBilling {
     public void settle(UUID id) {
         // Serializes duplicate deliveries and replays, including the first delivery with no
         // settlement row yet.
-        Facts event =
-                db.queryForObject(
-                        """
-SELECT user_id,key_id,project_id,model,started_at,usage_status,input_tokens,output_tokens,
-    (status='FAILED' AND http_status IN (400,401,403,413,429) AND provider=''
-     AND coalesce(payload->>'upstreamModel','')='' AND payload->'attempts'='[]'::jsonb
-     AND usage_status='MISSING' AND input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL)
-FROM usage_events WHERE request_id=? FOR UPDATE
-""",
-                        (r, n) ->
-                                new Facts(
-                                        r.getLong(1),
-                                        r.getLong(2),
-                                        r.getString(3),
-                                        r.getString(4),
-                                        r.getTimestamp(5),
-                                        r.getString(6),
-                                        r.getObject(7, Long.class),
-                                        r.getObject(8, Long.class),
-                                        r.getBoolean(9)),
-                        id);
+        Facts event = lockedFacts(id);
         if (db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM usage_settlements WHERE request_id=? AND"
-                    + " status<>'NEEDS_REVIEW')",
+                        + " status<>'NEEDS_REVIEW')",
                 Boolean.class,
                 id)) return;
         if (event.rejectedBeforeDispatch()) {
@@ -90,37 +70,70 @@ FROM usage_events WHERE request_id=? FOR UPDATE
             save(id, "NEEDS_REVIEW", "UNKNOWN_KEY_OWNERSHIP", null, null);
             return;
         }
-        List<Price> prices =
-                db.query(
-                        """
-SELECT p.id,p.input_price,p.output_price FROM model_prices p JOIN models m ON m.id=p.model_id
-WHERE m.alias=? AND p.effective_at<=? ORDER BY p.effective_at DESC,p.id DESC LIMIT 1
-""",
-                        (r, n) -> new Price(r.getLong(1), r.getBigDecimal(2), r.getBigDecimal(3)),
-                        event.model(),
-                        event.started());
+        List<Price> prices = pricesAtStart(event);
         if (prices.isEmpty()) {
             save(id, "NEEDS_REVIEW", "NO_PRICE_AT_START", null, null);
             return;
         }
         Price price = prices.getFirst();
         BigDecimal amount = cost(event.input(), event.output(), price.input(), price.output());
+        debitAccount(id, event, amount);
+        save(id, "SETTLED", "REPORTED_USAGE", price, amount);
+    }
+
+    private Facts lockedFacts(UUID id) {
+        return db.queryForObject(
+                """
+SELECT user_id,key_id,project_id,model,started_at,usage_status,input_tokens,output_tokens,
+    (status='FAILED' AND provider='' AND coalesce(payload->>'upstreamModel','')=''
+     AND payload->'attempts'='[]'::jsonb AND usage_status='MISSING'
+     AND input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL
+     AND payload->>'upstreamCost' IS NULL
+     AND (http_status IN (400,401,403,413,429)
+         OR (http_status=503 AND payload->>'rejectionReason'='RATE_LIMIT_UNAVAILABLE')))
+FROM usage_events WHERE request_id=? FOR UPDATE
+""",
+                (r, n) ->
+                        new Facts(
+                                r.getLong(1),
+                                r.getLong(2),
+                                r.getString(3),
+                                r.getString(4),
+                                r.getTimestamp(5),
+                                r.getString(6),
+                                r.getObject(7, Long.class),
+                                r.getObject(8, Long.class),
+                                r.getBoolean(9)),
+                id);
+    }
+
+    private List<Price> pricesAtStart(Facts event) {
+        return db.query(
+                """
+SELECT p.id,p.input_price,p.output_price FROM model_prices p JOIN models m ON m.id=p.model_id
+WHERE m.alias=? AND p.effective_at<=? ORDER BY p.effective_at DESC,p.id DESC LIMIT 1
+""",
+                (r, n) -> new Price(r.getLong(1), r.getBigDecimal(2), r.getBigDecimal(3)),
+                event.model(),
+                event.started());
+    }
+
+    private void debitAccount(UUID id, Facts event, BigDecimal amount) {
         BigDecimal balance =
                 db.queryForObject(
                         "UPDATE accounts SET balance=balance-?,updated_at=now() WHERE user_id=?"
-                            + " RETURNING balance",
+                                + " RETURNING balance",
                         BigDecimal.class,
                         amount,
                         event.userId());
         db.update(
                 "INSERT INTO ledger_entries(user_id,kind,amount,balance_after,request_id,reason)"
-                    + " VALUES (?,'USAGE',?,?,?,?)",
+                        + " VALUES (?,'USAGE',?,?,?,?)",
                 event.userId(),
                 amount.negate(),
                 balance,
                 id.toString(),
                 "Model usage: " + event.model());
-        save(id, "SETTLED", "REPORTED_USAGE", price, amount);
     }
 
     private void save(UUID id, String status, String reason, Price price, BigDecimal amount) {
@@ -142,8 +155,7 @@ amount=excluded.amount,settled_at=now() WHERE usage_settlements.status='NEEDS_RE
 
     @Transactional
     public void analyze(UUID id) {
-        // Read committed inbox facts; a Kafka record is a notification, never an alternate source
-        // of tokens or price.
+        // Read the immutable facts that Java committed when it advanced the gateway cursor.
         int inserted =
                 db.update(
                         """

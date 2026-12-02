@@ -1,7 +1,10 @@
 package dev.relay.platform.usage;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import dev.relay.platform.shared.Page;
@@ -24,11 +27,14 @@ import java.util.UUID;
 @Service
 class UsageQueries {
     private final JdbcTemplate db;
-    private final ObjectMapper mapper;
+    private final ObjectReader evidenceReader;
 
     UsageQueries(JdbcTemplate db, ObjectMapper mapper) {
         this.db = db;
-        this.mapper = mapper;
+        this.evidenceReader =
+                mapper.readerFor(ObjectNode.class)
+                        .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                        .without(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES);
     }
 
     private record Filter(String where, Object[] args, int page, int size) {}
@@ -101,12 +107,9 @@ class UsageQueries {
                                 row -> {
                                     try {
                                         ObjectNode event =
-                                                (ObjectNode)
-                                                        mapper.readTree((String) row.get("raw"));
+                                                evidenceReader.readValue((String) row.get("raw"));
                                         event.put("usageStatus", (String) row.get("usage_status"));
-                                        event.set(
-                                                "totalTokens",
-                                                mapper.valueToTree(row.get("total_tokens")));
+                                        event.put("totalTokens", (Long) row.get("total_tokens"));
                                         return event;
                                     } catch (JsonProcessingException ex) {
                                         throw new IllegalStateException(

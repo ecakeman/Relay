@@ -1,62 +1,63 @@
 package dev.relay.platform.usage;
 
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.amqp.core.MessageBuilder;
+import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
-import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 @Service
 class UsagePublisher {
-    private record Pending(UUID id, String payload) {}
+    private final UsageOutbox outbox;
+    private final RabbitTemplate rabbit;
 
-    private final JdbcTemplate db;
-    private final KafkaTemplate<String, String> kafka;
-    private final String topic;
-
-    UsagePublisher(
-            JdbcTemplate db,
-            KafkaTemplate<String, String> kafka,
-            @Value("${relay.usage.topic:gateway-usage-events}") String topic) {
-        this.db = db;
-        this.kafka = kafka;
-        this.topic = topic;
+    UsagePublisher(UsageOutbox outbox, RabbitTemplate rabbit) {
+        this.outbox = outbox;
+        this.rabbit = rabbit;
     }
 
-    @Transactional
     public boolean publishOne() {
-        List<Pending> rows =
-                db.query(
-                        """
-SELECT o.request_id,e.payload::text FROM usage_outbox o JOIN usage_events e USING(request_id)
-WHERE o.published_at IS NULL AND o.available_at<=now() ORDER BY o.available_at,o.request_id
-LIMIT 1 FOR UPDATE OF o SKIP LOCKED
-""",
-                        (r, n) -> new Pending(r.getObject(1, UUID.class), r.getString(2)));
-        if (rows.isEmpty()) return false;
-        Pending row = rows.getFirst();
+        var pending = outbox.claim();
+        if (pending.isEmpty()) return false;
+        var claim = pending.get();
         try {
-            kafka.send(topic, row.id().toString(), row.payload()).get(10, TimeUnit.SECONDS);
+            publish(claim);
         } catch (Exception ex) {
             if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
-            db.update(
-                    """
-UPDATE usage_outbox SET attempts=attempts+1,last_error=?,
-    available_at=now()+least(60,2*(attempts+1))*interval '1 second' WHERE request_id=?
-""",
-                    UsagePipeline.reason(ex),
-                    row.id());
+            outbox.retry(claim, UsagePipeline.reason(ex));
             return false;
         }
-        // An ACK followed by a rollback is safe: both consumers deduplicate by logical request ID.
-        db.update(
-                "UPDATE usage_outbox SET attempts=attempts+1,published_at=now(),last_error=NULL"
-                    + " WHERE request_id=?",
-                row.id());
+        // A crash here leaves the lease reclaimable. Each consumer deduplicates by requestId.
+        outbox.confirm(claim);
         return true;
+    }
+
+    void publish(UsageOutbox.Claim claim) throws Exception {
+        // Mandatory returns detect zero routes. Ensure both fixed bindings exist before each send.
+        rabbit.execute(
+                channel -> {
+                    for (String queue : UsageTopology.QUEUES) {
+                        channel.queueBind(queue, UsageTopology.EXCHANGE, UsageTopology.ROUTING_KEY);
+                    }
+                    return null;
+                });
+        var message =
+                MessageBuilder.withBody(claim.payload())
+                        .setContentType(MessageProperties.CONTENT_TYPE_JSON)
+                        .setDeliveryMode(MessageDeliveryMode.PERSISTENT)
+                        .setMessageId(claim.requestId().toString())
+                        .build();
+        var correlation = new CorrelationData(claim.token().toString());
+        rabbit.send(UsageTopology.EXCHANGE, UsageTopology.ROUTING_KEY, message, correlation);
+        var confirm = correlation.getFuture().get(5, TimeUnit.SECONDS);
+        if (!confirm.isAck())
+            throw new IllegalStateException("Broker rejected the publish: " + confirm.getReason());
+        if (correlation.getReturned() != null) {
+            throw new IllegalStateException(
+                    "Unroutable usage event: " + correlation.getReturned().getReplyText());
+        }
     }
 }

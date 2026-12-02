@@ -1,27 +1,28 @@
 package dev.relay.platform.usage;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import dev.relay.gateway.v1.UsagePage;
 
+import dev.relay.gateway.v1.UsagePage;
+import dev.relay.gateway.v1.UsageRecord;
+
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.sql.Timestamp;
-import java.util.ArrayList;
 import java.io.IOException;
-import java.util.List;
+import java.sql.Timestamp;
+import java.time.DateTimeException;
 import java.util.UUID;
 
 @Service
 class UsageInbox {
-    record Page(List<JsonNode> items, long nextCursor) {}
-
     private final JdbcTemplate db;
     private final ObjectMapper mapper;
     private final ObjectReader journalReader;
@@ -29,26 +30,11 @@ class UsageInbox {
     UsageInbox(JdbcTemplate db, ObjectMapper mapper) {
         this.db = db;
         this.mapper = mapper;
-        this.journalReader = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
-    }
-
-    @Transactional
-    public void collect(long requestedAfter, UsagePage page) {
-        var records = new ArrayList<JsonNode>(page.getItemsCount());
-        for (var item : page.getItemsList()) {
-            try {
-                JsonNode raw = journalReader.readTree(item.getRawPayload().newInput());
-                if (raw == null || !raw.path("cursor").isIntegralNumber()
-                        || raw.path("cursor").longValue() != item.getCursor()
-                        || !raw.path("requestId").asText().equals(item.getRequestId())) {
-                    throw new IllegalArgumentException("Journal identity differs from the protobuf record");
-                }
-                records.add(raw);
-            } catch (IOException ex) {
-                throw new IllegalArgumentException("Invalid gateway journal JSON", ex);
-            }
-        }
-        collect(requestedAfter, new Page(records, page.getNextCursor()));
+        this.journalReader =
+                mapper.reader()
+                        .with(
+                                DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+                                DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     long cursor() {
@@ -58,51 +44,24 @@ class UsageInbox {
     }
 
     @Transactional
-    public void collect(long requestedAfter, Page page) {
-        long committed =
+    public void collect(long after, UsagePage page) {
+        long current =
                 db.queryForObject(
                         "SELECT cursor_value FROM collector_checkpoints WHERE source='gateway' FOR"
                             + " UPDATE",
                         Long.class);
-        if (committed != requestedAfter)
-            return; // Another collector committed while this request was in flight.
-        if (page == null || page.items() == null)
-            throw new IllegalArgumentException("Gateway returned no page");
-        long last = committed;
-        for (JsonNode raw : page.items()) {
-            UsageEvent e = UsageEvent.read(raw, mapper);
-            if (e.cursor() <= last)
+        if (current != after) return;
+        if (page == null) throw new IllegalArgumentException("Gateway returned no page");
+        long last = after;
+        for (var item : page.getItemsList()) {
+            // Only the committed bbolt key establishes the position of a damaged journal value.
+            if (item.getCursor() <= last)
                 throw new IllegalArgumentException("Gateway cursors are not strictly increasing");
-            last = e.cursor();
-            int added =
-                    db.update(
-                            """
-INSERT INTO usage_events(request_id,source_cursor,user_id,key_id,project_id,model,provider,started_at,ended_at,
-    status,http_status,input_tokens,output_tokens,total_tokens,usage_status,duration_ms,payload)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb) ON CONFLICT(request_id) DO NOTHING
-""",
-                            e.requestId(),
-                            e.cursor(),
-                            e.userId(),
-                            e.keyId(),
-                            text(e.projectId()),
-                            text(e.model()),
-                            text(e.provider()),
-                            Timestamp.from(e.startedAt()),
-                            Timestamp.from(e.endedAt()),
-                            e.status(),
-                            e.httpStatus(),
-                            e.inputTokens(),
-                            e.outputTokens(),
-                            e.effectiveTotal(),
-                            e.meteringStatus(),
-                            e.durationMs(),
-                            raw.toString());
-            if (added == 1)
-                db.update("INSERT INTO usage_outbox(request_id) VALUES (?)", e.requestId());
+            last = item.getCursor();
+            collectRecord(item);
         }
-        if (page.nextCursor() != last)
-            throw new IllegalArgumentException("Gateway nextCursor does not match the last record");
+        if (last != page.getNextCursor())
+            throw new IllegalArgumentException("Gateway nextCursor differs from last record");
         db.update(
                 "UPDATE collector_checkpoints SET"
                     + " cursor_value=?,last_collection_at=now(),last_error=NULL WHERE"
@@ -110,16 +69,86 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb) ON CONFLICT(request_id) DO NOTH
                 last);
     }
 
-    private static String text(String value) {
-        return value == null ? "" : value;
+    private void collectRecord(UsageRecord item) {
+        byte[] bytes = item.getRawPayload().toByteArray();
+        JsonNode raw;
+        UsageEvent event;
+        String json;
+        try {
+            raw = journalReader.readTree(bytes);
+            event = UsageEvent.read(item, raw, mapper);
+            json = raw.toString();
+        } catch (IOException | IllegalArgumentException | DateTimeException ex) {
+            quarantine(item, bytes, "Invalid or inconsistent gateway journal evidence");
+            return;
+        }
+        // Some syntactically valid JSON values cannot be represented by PostgreSQL JSONB.
+        // A savepoint keeps that record local; connectivity, schema and transaction failures
+        // propagate.
+        var tx = TransactionAspectSupport.currentTransactionStatus();
+        var savepoint = tx.createSavepoint();
+        try {
+            int inserted =
+                    db.update(
+                            """
+INSERT INTO usage_events(request_id,source_cursor,user_id,key_id,project_id,model,provider,started_at,ended_at,
+    status,http_status,input_tokens,output_tokens,total_tokens,usage_status,duration_ms,payload,gateway_raw)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?) ON CONFLICT(request_id) DO NOTHING
+""",
+                            event.requestId(),
+                            event.cursor(),
+                            event.userId(),
+                            event.keyId(),
+                            event.projectId(),
+                            event.model(),
+                            event.provider(),
+                            Timestamp.from(event.startedAt()),
+                            Timestamp.from(event.endedAt()),
+                            event.status(),
+                            event.httpStatus(),
+                            event.inputTokens(),
+                            event.outputTokens(),
+                            event.effectiveTotal(),
+                            event.meteringStatus(),
+                            event.durationMs(),
+                            json,
+                            bytes);
+            if (inserted == 1) {
+                db.update("INSERT INTO usage_outbox(request_id) VALUES (?)", event.requestId());
+            } else {
+                quarantine(item, bytes, "Request ID already belongs to an earlier journal cursor");
+            }
+        } catch (DataAccessException ex) {
+            if (!(ex.getMostSpecificCause() instanceof java.sql.SQLException sql)
+                    || sql.getSQLState() == null
+                    || !sql.getSQLState().startsWith("22")) throw ex;
+            tx.rollbackToSavepoint(savepoint);
+            quarantine(
+                    item,
+                    bytes,
+                    "PostgreSQL cannot represent journal evidence (" + sql.getSQLState() + ")");
+        }
+        tx.releaseSavepoint(savepoint);
+    }
+
+    private void quarantine(UsageRecord item, byte[] bytes, String reason) {
+        // The header can be as corrupt as the body, including characters that PG text cannot store.
+        db.update(
+                "INSERT INTO usage_quarantine(source_cursor,request_id,payload,reason) VALUES"
+                    + " (?,?,?,?)",
+                item.getCursor(),
+                UsageEvent.canonicalRequestId(item.getRequestId()),
+                bytes,
+                reason);
     }
 
     @Transactional
     public void replay(UUID id, long adminId) {
         if (db.update(
-                        "UPDATE usage_outbox SET"
-                            + " published_at=NULL,attempts=0,available_at=now(),last_error=NULL"
-                            + " WHERE request_id=?",
+                        """
+UPDATE usage_outbox SET published_at=NULL,attempts=0,available_at=now(),last_error=NULL,claim_token=NULL,lease_until=NULL
+WHERE request_id=?
+""",
                         id)
                 == 0)
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Usage record not found");

@@ -32,7 +32,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SpringBootTest(properties = {
         "relay.admin-email=ledger-admin@example.test", "relay.admin-password=test-ledger-password",
         "relay.initial-credits=20", "relay.internal-token=isolated-test", "relay.gateway-sync-ms=3600000",
-        "relay.usage.jobs-enabled=false", "relay.usage.listeners-enabled=false", "spring.kafka.admin.auto-create=false"
+        "relay.usage.jobs-enabled=false", "relay.usage.listeners-enabled=false"
 })
 class UsageLedgerConcurrencyIntegrationTest {
     @Container static final PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16");
@@ -77,7 +77,7 @@ class UsageLedgerConcurrencyIntegrationTest {
             event.putArray("attempts").addObject().put("provider", "openai").put("httpStatus", 200);
             events.add(event);
         }
-        inbox.collect(cursor, new UsageInbox.Page(events, cursor + events.size()));
+        inbox.collect(cursor, GatewayPages.page(events, cursor + events.size()));
 
         // With six possible debits the manual deduction can succeed under every interleaving.
         List<Runnable> first = deliveries(ids.subList(0, 6));

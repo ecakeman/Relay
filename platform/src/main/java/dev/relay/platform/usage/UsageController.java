@@ -82,7 +82,7 @@ class UsageController {
     }
 
     @GetMapping("/api/admin/pipeline")
-    Map<String, Object> pipeline() {
+    UsageHealth.Snapshot pipeline() {
         return health.snapshot();
     }
 

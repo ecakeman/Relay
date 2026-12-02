@@ -48,8 +48,7 @@ import java.util.concurrent.Executors;
             "relay.internal-token=integration-test-only",
             "relay.gateway-sync-ms=3600000",
             "relay.usage.jobs-enabled=false",
-            "relay.usage.listeners-enabled=false",
-            "spring.kafka.admin.auto-create=false"
+            "relay.usage.listeners-enabled=false"
         })
 class PlatformBusinessIntegrationTest {
     @Container

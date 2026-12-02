@@ -1,0 +1,4 @@
+data/
+*.db
+*.test
+relay-gateway

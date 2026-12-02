@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
@@ -162,13 +163,19 @@ def send_chat(api, secret, case):
     return request_id
 
 
-def drain(api, admin):
+def drain(api, admin, after=None):
     def caught_up():
         p = api.get("/api/admin/pipeline", admin)
-        groups = p.get("groups", [])
-        return (p["pendingOutbox"] == 0 and len({g["groupId"] for g in groups}) >= 2
-                and all(g.get("lag") == 0 and not g.get("error") for g in groups))
-    wait_for("outbox publication and both Kafka consumer groups", caught_up, timeout=120)
+        queues = p["queues"]
+        if p["pendingOutbox"] or {q["queue"] for q in queues} != {"relay.usage.billing", "relay.usage.analytics"}:
+            return None
+        if any(q["ready"] != 0 or not q["lastSuccessAt"] or q["error"] for q in queues):
+            return None
+        progress = {q["queue"]: datetime.fromisoformat(q["lastSuccessAt"].replace('Z', '+00:00')) for q in queues}
+        if after and any(when <= after[name] for name, when in progress.items()):
+            return None
+        return progress
+    return wait_for("published outbox and both consumer commits", caught_up, timeout=120)
 
 
 def keyed(items):
@@ -260,9 +267,9 @@ def standard(api, admin):
     api.http(f"/api/keys/{key['id']}/statistics", foreign, expected=(404,))
     api.http(f"/api/keys/{key['id']}/disable", foreign, method="POST", expected=(404,))
     api.http("/api/admin/pipeline", foreign, expected=(403,))
-    drain(api, admin)
+    before_replay = drain(api, admin)
     api.post(f"/api/admin/usage/{ident}/replay", admin, expected=(202,))
-    drain(api, admin)
+    drain(api, admin, after=before_replay)
     check(reconcile(api, token, owner, key["id"], calls, start_balance) == charged, "Replay changed total")
     print(f"PASS {len(calls)} logical requests, both providers/consumers, SSE, fallback, usage quality, isolation, ledger/bills, replay. Credits charged {charged:.6f}.", flush=True)
 
@@ -288,7 +295,6 @@ def service_stopped(service):
 
 
 def recovery(api, admin):
-    check(urlsplit(api.base).hostname in ("127.0.0.1", "localhost", "::1"), "Recovery needs the local Compose project")
     user = new_user(api)
     session = user["token"]
     first, second = new_key(api, session, "disable-offline"), new_key(api, session, "rotate-offline")
@@ -311,17 +317,56 @@ def recovery(api, admin):
     drain(api, admin)
     print("PASS platform downtime backlog, gateway restart, offline disable/rotation, old credentials rejected and new credential settled.", flush=True)
 
+    def settlement(request_id):
+        entries = api.get('/api/settlements?requestId=' + request_id, session)['items']
+        return entries[0] if entries else None
+
+    with service_stopped('redis'):
+        rejected_id = send_chat(api, rotated['secret'], Case('relay-chat', 'redis offline', http=503))
+        rejected = wait_for('pre-dispatch rejection collected and settled', lambda: settlement(rejected_id))
+        check(rejected['status'] == 'NO_CHARGE' and rejected['amount'] == 0, 'Redis rejection was billed')
+        event = api.get('/api/usage?requestId=' + rejected_id, session)['items'][0]
+        check(not event['attempts'] and event.get('rejectionReason') == 'RATE_LIMIT_UNAVAILABLE',
+              'Missing evidence of pre-dispatch Redis failure')
+    wait_for('gateway ready after Redis restart', lambda: 'healthy' == compose_service_health('gateway'))
+    with service_stopped('rabbitmq'):
+        backlog_id = send_chat(api, rotated['secret'], Case('relay-chat', 'broker offline'))
+        wait_for('usage collected while broker offline', lambda: api.get('/api/usage?requestId=' + backlog_id, session)['items'])
+        check(settlement(backlog_id) is None, 'Broker-offline request was already settled')
+        snapshot = api.get('/api/admin/pipeline', admin)
+        check(snapshot['pendingOutbox'] > 0 and all(q['ready'] is None and q['error'] for q in snapshot['queues']),
+              'Outbox or unavailable queue state was incorrectly reported')
+    processed = wait_for('billing catches up after broker restart', lambda: settlement(backlog_id), timeout=180)
+    check(processed['status'] == 'SETTLED', 'Backlogged request was not billed')
+    wait_for('analytics catches up after broker restart',
+             lambda: api.get('/api/statistics?requestId=' + backlog_id, session)['requestCount'] == 1)
+    drain(api, admin)
+    check(sum(row.get('requestId') == backlog_id for row in api.get('/api/ledger?size=100', session)['items']) == 1,
+          'Recovered request has incorrect number of ledger entries')
+    print('PASS Redis outage returns 503 with zero charge; broker outage retains the event and posts one charge after recovery.', flush=True)
+
+
+def compose_service_health(service):
+    return compose('ps', '--format', '{{.Health}}', service, output=True)
+
 
 def main():
     cfg = settings()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=cfg.get("RELAY_BASE_URL", "http://127.0.0.1:" + cfg.get("RELAY_PORT", "18740")))
-    parser.add_argument("--recovery", action="store_true", help="Also stop and restart this local Compose project's platform and gateway in sequence")
+    parser.add_argument("--recovery", action="store_true", help="Exercise local platform, gateway, Redis and RabbitMQ outages in sequence")
     args = parser.parse_args()
     check(cfg.get("ADMIN_EMAIL") and cfg.get("ADMIN_PASSWORD"), "Set ADMIN_EMAIL/ADMIN_PASSWORD or initialize the project .env")
     for name in ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"):
         check(urlsplit(cfg.get(name, "http://mock:8090")).hostname in ("mock", "127.0.0.1", "localhost", "::1"), "E2E tests require the local deterministic mock upstreams")
     api = API(args.base_url)
+    if args.recovery:
+        entry = urlsplit(api.base)
+        check(entry.hostname in ('127.0.0.1', 'localhost', '::1'), 'Recovery needs the local Compose project')
+        published = compose('port', 'frontend', '80', output=True).splitlines()
+        selected_port = entry.port or (443 if entry.scheme == 'https' else 80)
+        check(any(urlsplit('//' + binding).port == selected_port for binding in published),
+              'Recovery URL differs from the selected Compose project. Check COMPOSE_PROJECT_NAME and --base-url.')
     admin = api.post("/api/auth/login", data={"email": cfg["ADMIN_EMAIL"], "password": cfg["ADMIN_PASSWORD"]})["token"]
     standard(api, admin)
     if args.recovery:

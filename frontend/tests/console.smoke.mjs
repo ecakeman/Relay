@@ -234,12 +234,14 @@ async function operations(page, account) {
   await action(page, 'PUT', `/api/admin/models/${model.id}`, () => button(page, '确认').click())
   await button(modelRow, '上架').waitFor()
 
-  stage = 'observing collector and independent Kafka consumers'
+  stage = 'observing the collector and both RabbitMQ queues'
   const pipeline = await action(page, 'GET', '/api/admin/pipeline', () => route(page, '采集与消息'))
   assert.ok(pipeline.cursor > 0 && !pipeline.lastCollectionError)
-  for (const group of ['relay-billing', 'relay-analytics']) {
-    assert.ok(pipeline.groups.some(item => item.groupId === group && Number.isFinite(item.lag) && !item.error))
-    await rows(page).getByText(group, {exact: true}).waitFor()
+  for (const name of ['relay.usage.billing', 'relay.usage.analytics']) {
+    const queue = pipeline.queues.find(item => item.queue === name)
+    assert.ok(queue && Number.isInteger(queue.ready) && Number.isInteger(queue.deadLetterReady) && !queue.error)
+    assert.ok(queue.lastSuccessAt && Number.isFinite(Date.parse(queue.lastSuccessAt)))
+    await rows(page).getByText(name, {exact: true}).waitFor()
   }
   await action(page, 'POST', '/api/auth/logout', () => button(page, '退出登录').click())
 }

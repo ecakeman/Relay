@@ -3,7 +3,9 @@ package dev.relay.platform.sync;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClientException;
+import dev.relay.gateway.v1.KeyState;
+import dev.relay.gateway.v1.ModelState;
+import io.grpc.StatusRuntimeException;
 
 import java.util.List;
 
@@ -13,8 +15,6 @@ public class GatewaySync {
     private final GatewayClient client;
 
     record Resource(String type, long id) {}
-
-    record Model(String alias, GatewayClient.ModelState state) {}
 
     public GatewaySync(JdbcTemplate db, GatewayClient client) {
         this.db = db;
@@ -69,17 +69,13 @@ FROM gateway_sync s JOIN api_keys k ON k.id=s.resource_id JOIN users u ON u.id=k
 WHERE s.resource_type='KEY' AND k.id=? AND s.synced_version<s.version
 """,
                             (rs, i) ->
-                                    new GatewayClient.KeyState(
-                                            rs.getLong(1),
-                                            rs.getLong(2),
-                                            rs.getString(3),
-                                            rs.getString(4),
-                                            rs.getBoolean(5),
-                                            rs.getLong(6)),
+                                    KeyState.newBuilder().setKeyId(rs.getLong(1)).setUserId(rs.getLong(2))
+                                            .setProjectId(rs.getString(3)).setKeyHash(rs.getString(4))
+                                            .setEnabled(rs.getBoolean(5)).setVersion(rs.getLong(6)).build(),
                             id);
             if (rows.isEmpty()) return true;
             var key = rows.getFirst();
-            version = key.version();
+            version = key.getVersion();
             write = () -> client.putKey(key);
         } else {
             var rows =
@@ -89,26 +85,24 @@ SELECT m.alias,m.enabled,s.version FROM gateway_sync s JOIN models m ON m.id=s.r
 WHERE s.resource_type='MODEL' AND m.id=? AND s.synced_version<s.version
 """,
                             (rs, i) ->
-                                    new Model(
-                                            rs.getString(1),
-                                            new GatewayClient.ModelState(
-                                                    rs.getBoolean(2), rs.getLong(3))),
+                                    ModelState.newBuilder().setAlias(rs.getString(1))
+                                            .setEnabled(rs.getBoolean(2)).setVersion(rs.getLong(3)).build(),
                             id);
             if (rows.isEmpty()) return true;
             var model = rows.getFirst();
-            version = model.state.version();
-            write = () -> client.putModel(model.alias, model.state);
+            version = model.getVersion();
+            write = () -> client.putModel(model);
         }
         try {
             write.run();
-        } catch (RestClientException ex) {
+        } catch (StatusRuntimeException ex) {
             db.update(
                     """
                     UPDATE gateway_sync SET attempts=attempts+1,last_error=?,next_attempt_at=now()+
                     interval '1 second'*least(60,power(2,least(attempts,6)))
                     WHERE resource_type=? AND resource_id=? AND version=? AND synced_version<version
                     """,
-                    ex.getClass().getSimpleName(),
+                    ex.getStatus().getCode().name(),
                     type,
                     id,
                     version);

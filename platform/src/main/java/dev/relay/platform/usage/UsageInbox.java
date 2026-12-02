@@ -2,6 +2,9 @@ package dev.relay.platform.usage;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import dev.relay.gateway.v1.UsagePage;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -10,6 +13,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.io.IOException;
 import java.util.List;
 import java.util.UUID;
 
@@ -19,10 +24,31 @@ class UsageInbox {
 
     private final JdbcTemplate db;
     private final ObjectMapper mapper;
+    private final ObjectReader journalReader;
 
     UsageInbox(JdbcTemplate db, ObjectMapper mapper) {
         this.db = db;
         this.mapper = mapper;
+        this.journalReader = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+    }
+
+    @Transactional
+    public void collect(long requestedAfter, UsagePage page) {
+        var records = new ArrayList<JsonNode>(page.getItemsCount());
+        for (var item : page.getItemsList()) {
+            try {
+                JsonNode raw = journalReader.readTree(item.getRawPayload().newInput());
+                if (raw == null || !raw.path("cursor").isIntegralNumber()
+                        || raw.path("cursor").longValue() != item.getCursor()
+                        || !raw.path("requestId").asText().equals(item.getRequestId())) {
+                    throw new IllegalArgumentException("Journal identity differs from the protobuf record");
+                }
+                records.add(raw);
+            } catch (IOException ex) {
+                throw new IllegalArgumentException("Invalid gateway journal JSON", ex);
+            }
+        }
+        collect(requestedAfter, new Page(records, page.getNextCursor()));
     }
 
     long cursor() {
@@ -39,7 +65,7 @@ class UsageInbox {
                             + " UPDATE",
                         Long.class);
         if (committed != requestedAfter)
-            return; // Another process completed this page during the HTTP call.
+            return; // Another collector committed while this request was in flight.
         if (page == null || page.items() == null)
             throw new IllegalArgumentException("Gateway returned no page");
         long last = committed;

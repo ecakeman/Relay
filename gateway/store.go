@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -49,21 +51,23 @@ type attempt struct {
 }
 
 type record struct {
-	Cursor        int64     `json:"cursor"`
-	RequestID     string    `json:"requestId"`
-	UserID        int64     `json:"userId"`
-	KeyID         int64     `json:"keyId"`
-	ProjectID     string    `json:"projectId"`
-	Model         string    `json:"model"`
-	Provider      string    `json:"provider"`
-	UpstreamModel string    `json:"upstreamModel"`
-	Started       time.Time `json:"startedAt"`
-	Ended         time.Time `json:"endedAt"`
-	Status        string    `json:"status"`
-	Code          int       `json:"httpStatus"`
-	Duration      int64     `json:"durationMs"`
-	Error         *string   `json:"error"`
-	Attempts      []attempt `json:"attempts"`
+	journalRaw      []byte
+	RejectionReason string    `json:"rejectionReason,omitempty"`
+	Cursor          int64     `json:"cursor"`
+	RequestID       string    `json:"requestId"`
+	UserID          int64     `json:"userId"`
+	KeyID           int64     `json:"keyId"`
+	ProjectID       string    `json:"projectId"`
+	Model           string    `json:"model"`
+	Provider        string    `json:"provider"`
+	UpstreamModel   string    `json:"upstreamModel"`
+	Started         time.Time `json:"startedAt"`
+	Ended           time.Time `json:"endedAt"`
+	Status          string    `json:"status"`
+	Code            int       `json:"httpStatus"`
+	Duration        int64     `json:"durationMs"`
+	Error           *string   `json:"error"`
+	Attempts        []attempt `json:"attempts"`
 	usage
 }
 
@@ -129,9 +133,12 @@ func hashKey(raw string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func (s *store) syncKey(state keyState) error {
+func (s *store) syncKey(ctx context.Context, state keyState) error {
 	state.KeyHash = strings.ToLower(state.KeyHash)
 	return s.db.Update(func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		keys, hashes := tx.Bucket([]byte("keys")), tx.Bucket([]byte("hashes"))
 		id := numberKey(state.KeyID)
 		if value := keys.Get(id); value != nil {
@@ -159,8 +166,11 @@ func (s *store) syncKey(state keyState) error {
 	})
 }
 
-func (s *store) syncModel(alias string, state modelState) error {
+func (s *store) syncModel(ctx context.Context, alias string, state modelState) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		b := tx.Bucket([]byte("models"))
 		key := []byte(alias)
 		if data := b.Get(key); data != nil {
@@ -245,16 +255,27 @@ func (s *store) page(after int64, limit int) (page, error) {
 	err := s.db.View(func(tx *bolt.Tx) error {
 		c := tx.Bucket([]byte("usage")).Cursor()
 		k, v := c.Seek(numberKey(after))
+		var payloadBytes int
 		for ; k != nil && len(p.Items) < limit; k, v = c.Next() {
-			if int64(binary.BigEndian.Uint64(k)) <= after {
+			if len(k) != 8 || binary.BigEndian.Uint64(k) > math.MaxInt64 {
+				return errors.New("invalid usage journal key")
+			}
+			cursor := int64(binary.BigEndian.Uint64(k))
+			if cursor <= after {
 				continue
 			}
-			var r record
-			if err := json.Unmarshal(v, &r); err != nil {
-				return err
+			if payloadBytes+len(v) > 2<<20 && len(p.Items) != 0 {
+				break
 			}
+			var r record
+			if err := json.Unmarshal(v, &r); err != nil || r.Cursor != cursor {
+				// Keep the entry available for collector quarantine even when its body is damaged.
+				r = record{}
+			}
+			r.Cursor, r.journalRaw = cursor, bytes.Clone(v)
 			p.Items = append(p.Items, r)
-			p.NextCursor = r.Cursor
+			p.NextCursor = cursor
+			payloadBytes += len(v)
 		}
 		return nil
 	})

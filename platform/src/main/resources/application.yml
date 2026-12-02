@@ -37,7 +37,8 @@ management:
 server:
   port: 8080
 relay:
-  gateway-url: ${GATEWAY_URL:http://gateway:8081}
+  gateway-grpc-target: ${GATEWAY_GRPC_TARGET:gateway:9090}
+  gateway-grpc-tls-ca: ${GATEWAY_GRPC_TLS_CA:}
   internal-token: ${INTERNAL_TOKEN}
   initial-credits: ${INITIAL_CREDITS:100.000000}
   admin-email: ${ADMIN_EMAIL:}

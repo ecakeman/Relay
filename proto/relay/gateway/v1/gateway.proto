@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package relay.gateway.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "relay/gateway/generated/gatewayv1";
+option java_package = "dev.relay.gateway.v1";
+option java_multiple_files = true;
+
+service GatewayControl {
+  rpc ApplyKeyState(KeyState) returns (google.protobuf.Empty);
+  rpc ApplyModelState(ModelState) returns (google.protobuf.Empty);
+  rpc ReadUsagePage(ReadUsagePageRequest) returns (UsagePage);
+}
+
+message KeyState {
+  int64 key_id = 1;
+  int64 user_id = 2;
+  string project_id = 3;
+  string key_hash = 4;
+  optional bool enabled = 5;
+  int64 version = 6;
+}
+
+message ModelState {
+  string alias = 1;
+  optional bool enabled = 2;
+  int64 version = 3;
+}
+
+message ReadUsagePageRequest {
+  int64 after = 1;
+  int32 limit = 2;
+}
+
+message UsagePage {
+  repeated UsageRecord items = 1;
+  int64 next_cursor = 2;
+}
+
+message Metering {
+  optional int64 input_tokens = 1;
+  optional int64 output_tokens = 2;
+  optional int64 total_tokens = 3;
+  string usage_status = 4;
+  // Exact decimal supplied by the upstream, including exponent if present.
+  optional string upstream_cost = 5;
+}
+
+message UpstreamAttempt {
+  string provider = 1;
+  string upstream_model = 2;
+  google.protobuf.Timestamp started_at = 3;
+  google.protobuf.Timestamp ended_at = 4;
+  int32 http_status = 5;
+  optional string error = 6;
+  Metering metering = 7;
+}
+
+message UsageRecord {
+  // The committed journal key determines ordering, including for malformed historical entries.
+  int64 cursor = 1;
+  string request_id = 2;
+  int64 user_id = 3;
+  int64 key_id = 4;
+  string project_id = 5;
+  string model = 6;
+  string provider = 7;
+  string upstream_model = 8;
+  google.protobuf.Timestamp started_at = 9;
+  google.protobuf.Timestamp ended_at = 10;
+  string status = 11;
+  int32 http_status = 12;
+  Metering metering = 13;
+  repeated UpstreamAttempt attempts = 14;
+  int64 duration_ms = 15;
+  optional string error = 16;
+  // Original bbolt journal value. Preserves historical and provider-specific evidence.
+  bytes raw_payload = 17;
+  optional string rejection_reason = 18;
+}

@@ -1,0 +1,7 @@
+**
+!platform/
+!platform/pom.xml
+!platform/src/
+!platform/src/**
+!proto/
+!proto/**

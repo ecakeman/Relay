@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +18,12 @@ import (
 
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	pb "relay/gateway/generated/gatewayv1"
 )
 
 const fixtureKey = "local-user-key-used-only-in-tests"
@@ -28,6 +34,7 @@ type fixture struct {
 	store   *store
 	key     keyState
 	path    string
+	control pb.GatewayControlClient
 }
 
 func setup(t *testing.T, upstream http.Handler, timeout time.Duration, rate int) *fixture {
@@ -48,7 +55,22 @@ func setup(t *testing.T, upstream http.Handler, timeout time.Duration, rate int)
 	}
 	srv := httptest.NewServer(newServer(cfg, db).handler())
 	t.Cleanup(srv.Close)
-	return &fixture{srv, db, keyState{17, 23, "personal", hashKey(fixtureKey), true, 1}, path}
+	control, err := newControlServer(db, fixtureToken, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = control.Serve(listener) }()
+	t.Cleanup(func() { stopControl(control, time.Second) })
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return &fixture{srv, db, keyState{17, 23, "personal", hashKey(fixtureKey), true, 1}, path, pb.NewGatewayControlClient(conn)}
 }
 func (f *fixture) request(t *testing.T, method, path, token string, body any) (int, []byte) {
 	t.Helper()
@@ -64,11 +86,7 @@ func (f *fixture) request(t *testing.T, method, path, token string, body any) (i
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.HasPrefix(path, "/internal/") {
-		req.Header.Set("X-Internal-Token", token)
-	} else {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := f.gateway.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -80,18 +98,34 @@ func (f *fixture) request(t *testing.T, method, path, token string, body any) (i
 	}
 	return resp.StatusCode, b
 }
-func (f *fixture) sync(t *testing.T, path string, body any, want int) {
+func rpcContext(token string) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(metadata.AppendToOutgoingContext(context.Background(), controlTokenHeader, token), 3*time.Second)
+}
+
+func (f *fixture) syncKey(t *testing.T, key keyState, want codes.Code) {
 	t.Helper()
-	code, b := f.request(t, "PUT", path, fixtureToken, body)
-	if code != want {
-		t.Fatalf("%s=%d, want %d: %s", path, code, want, b)
+	ctx, cancel := rpcContext(fixtureToken)
+	defer cancel()
+	_, err := f.control.ApplyKeyState(ctx, &pb.KeyState{KeyId: key.KeyID, UserId: key.UserID, ProjectId: key.ProjectID, KeyHash: key.KeyHash, Enabled: &key.Enabled, Version: key.Version})
+	if status.Code(err) != want {
+		t.Fatalf("apply key = %v, want %s", err, want)
+	}
+}
+
+func (f *fixture) syncModel(t *testing.T, alias string, state modelState, want codes.Code) {
+	t.Helper()
+	ctx, cancel := rpcContext(fixtureToken)
+	defer cancel()
+	_, err := f.control.ApplyModelState(ctx, &pb.ModelState{Alias: alias, Enabled: &state.Enabled, Version: state.Version})
+	if status.Code(err) != want {
+		t.Fatalf("apply model = %v, want %s", err, want)
 	}
 }
 func (f *fixture) enable(t *testing.T) {
 	t.Helper()
-	f.sync(t, "/internal/keys/17", f.key, 204)
+	f.syncKey(t, f.key, codes.OK)
 	for _, m := range []string{"relay-chat", "relay-messages"} {
-		f.sync(t, "/internal/models/"+m, modelState{true, 1}, 204)
+		f.syncModel(t, m, modelState{true, 1}, codes.OK)
 	}
 }
 func input(model, text string, stream bool) map[string]any {
@@ -103,20 +137,37 @@ func (f *fixture) chat(t *testing.T, key, model, text string, stream bool) (int,
 }
 func (f *fixture) records(t *testing.T, after int64, limit int) page {
 	t.Helper()
-	code, b := f.request(t, "GET", fmt.Sprintf("/internal/usage?after=%d&limit=%d", after, limit), fixtureToken, nil)
-	var p page
-	if code != 200 || json.Unmarshal(b, &p) != nil {
-		t.Fatalf("page %d: %s", code, b)
+	ctx, cancel := rpcContext(fixtureToken)
+	defer cancel()
+	reply, err := f.control.ReadUsagePage(ctx, &pb.ReadUsagePageRequest{After: after, Limit: int32(limit)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := page{NextCursor: reply.NextCursor}
+	for _, item := range reply.Items {
+		var r record
+		if err := json.Unmarshal(item.RawPayload, &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Cursor != item.Cursor || r.RequestID != item.RequestId {
+			t.Fatal("journal identity changed")
+		}
+		p.Items = append(p.Items, r)
 	}
 	return p
 }
 
 func TestSyncAuthAndIsolation(t *testing.T) {
 	f := setup(t, mockHandler(), time.Second, 20)
-	if code, _ := f.request(t, "PUT", "/internal/keys/17", "wrong", f.key); code != 401 {
+	ctx, cancel := rpcContext("wrong")
+	defer cancel()
+	if _, err := f.control.ApplyKeyState(ctx, &pb.KeyState{}); status.Code(err) != codes.Unauthenticated {
+		t.Fatal(err)
+	}
+	if code, _ := f.request(t, "GET", "/internal/usage", fixtureToken, nil); code != 404 {
 		t.Fatal(code)
 	}
-	f.sync(t, "/internal/keys/17", f.key, 204)
+	f.syncKey(t, f.key, codes.OK)
 	if code, _ := f.chat(t, fixtureKey, "relay-chat", "hi", false); code != 403 {
 		t.Fatal(code)
 	}
@@ -127,27 +178,27 @@ func TestSyncAuthAndIsolation(t *testing.T) {
 	disabled := f.key
 	disabled.Enabled = false
 	disabled.Version = 3
-	f.sync(t, "/internal/keys/17", disabled, 204)
-	f.sync(t, "/internal/keys/17", f.key, 204)
-	f.sync(t, "/internal/keys/17", disabled, 204)
+	f.syncKey(t, disabled, codes.OK)
+	f.syncKey(t, f.key, codes.OK)
+	f.syncKey(t, disabled, codes.OK)
 	conflict := disabled
 	conflict.Enabled = true
-	f.sync(t, "/internal/keys/17", conflict, 409)
+	f.syncKey(t, conflict, codes.FailedPrecondition)
 	if code, _ := f.chat(t, fixtureKey, "relay-chat", "hi", false); code != 401 {
 		t.Fatal(code)
 	}
 	rotated := f.key
 	rotated.KeyHash = hashKey("rotated-test")
 	rotated.Version = 4
-	f.sync(t, "/internal/keys/17", rotated, 204)
+	f.syncKey(t, rotated, codes.OK)
 	if code, _ := f.chat(t, fixtureKey, "relay-chat", "hi", false); code != 401 {
 		t.Fatal(code)
 	}
 	if code, _ := f.chat(t, "rotated-test", "relay-chat", "hi", false); code != 200 {
 		t.Fatal(code)
 	}
-	f.sync(t, "/internal/models/relay-chat", modelState{false, 2}, 204)
-	f.sync(t, "/internal/models/relay-chat", modelState{true, 1}, 204)
+	f.syncModel(t, "relay-chat", modelState{false, 2}, codes.OK)
+	f.syncModel(t, "relay-chat", modelState{true, 1}, codes.OK)
 	if code, _ := f.chat(t, "rotated-test", "relay-chat", "hi", false); code != 403 {
 		t.Fatal(code)
 	}
@@ -363,9 +414,11 @@ func TestRateAndInvalidCursor(t *testing.T) {
 	if code, _ := f.chat(t, fixtureKey, "relay-chat", "two", false); code != 429 {
 		t.Fatal(code)
 	}
-	for _, v := range []int{-1, 1001} {
-		if code, _ := f.request(t, "GET", "/internal/usage?limit="+strconv.Itoa(v), fixtureToken, nil); code != 400 {
-			t.Fatal(code)
+	ctx, cancel := rpcContext(fixtureToken)
+	defer cancel()
+	for _, v := range []int32{-1, 0, 1001} {
+		if _, err := f.control.ReadUsagePage(ctx, &pb.ReadUsagePageRequest{Limit: v}); status.Code(err) != codes.InvalidArgument {
+			t.Fatal(err)
 		}
 	}
 }
@@ -381,9 +434,9 @@ func TestAliasMatchesCatalog(t *testing.T) {
 	gw := httptest.NewServer(s.handler())
 	defer gw.Close()
 	f.gateway = gw
-	f.sync(t, "/internal/models/chat:v2", modelState{true, 1}, 400)
-	f.sync(t, "/internal/models/"+alias+"a", modelState{true, 1}, 400)
-	f.sync(t, "/internal/models/"+alias, modelState{true, 1}, 204)
+	f.syncModel(t, "chat:v2", modelState{true, 1}, codes.InvalidArgument)
+	f.syncModel(t, alias+"a", modelState{true, 1}, codes.InvalidArgument)
+	f.syncModel(t, alias, modelState{true, 1}, codes.OK)
 	if code, body := f.chat(t, fixtureKey, alias, "alias", false); code != 200 {
 		t.Fatalf("100-character alias %d: %s", code, body)
 	}

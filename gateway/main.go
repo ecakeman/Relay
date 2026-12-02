@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"google.golang.org/grpc"
 )
 
 type route struct {
@@ -128,45 +130,76 @@ func providerClient(allowPrivate bool) *http.Client {
 }
 
 func run() error {
-	var handler http.Handler
-	var db *store
-	addr := env("GATEWAY_ADDR", ":8081")
-	if len(os.Args) == 2 && os.Args[1] == "--mock" {
-		handler = mockHandler()
-		addr = env("MOCK_ADDR", ":8090")
-	} else {
-		if len(os.Args) != 1 {
-			return errors.New("usage: relay-gateway [--mock]")
-		}
-		cfg, err := loadConfig()
-		if err != nil {
-			return err
-		}
-		db, err = openStore(env("GATEWAY_DB", "./data/gateway.db"))
-		if err != nil {
-			return err
-		}
-		defer db.db.Close()
-		handler = newServer(cfg, db).handler()
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10, BaseContext: func(net.Listener) context.Context { return ctx }}
-	done := make(chan struct{})
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-		close(done)
-	}()
-	slog.Info("listening", "address", addr)
-	err := srv.ListenAndServe()
-	if errors.Is(err, http.ErrServerClosed) {
-		<-done
-		return nil
+	if len(os.Args) == 2 && os.Args[1] == "--mock" {
+		return serveListeners(ctx, env("MOCK_ADDR", ":8090"), mockHandler(), "", nil)
 	}
-	return err
+	if len(os.Args) != 1 {
+		return errors.New("usage: relay-gateway [--mock]")
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	db, err := openStore(env("GATEWAY_DB", "./data/gateway.db"))
+	if err != nil {
+		return err
+	}
+	defer db.db.Close()
+	control, err := newControlServer(db, cfg.Token, os.Getenv("GATEWAY_GRPC_TLS_CERT"), os.Getenv("GATEWAY_GRPC_TLS_KEY"))
+	if err != nil {
+		return err
+	}
+	return serveListeners(ctx, env("GATEWAY_ADDR", ":8081"), newServer(cfg, db).handler(), env("GATEWAY_GRPC_ADDR", ":9090"), control)
+}
+
+func serveListeners(ctx context.Context, httpAddr string, handler http.Handler, grpcAddr string, control *grpc.Server) error {
+	publicListener, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		return err
+	}
+	defer publicListener.Close()
+	requestCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	public := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
+		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10, BaseContext: func(net.Listener) context.Context { return requestCtx }}
+	results := make(chan error, 2)
+	if control != nil {
+		internal, err := net.Listen("tcp", grpcAddr)
+		if err != nil {
+			return err
+		}
+		slog.Info("control listening", "address", internal.Addr().String())
+		go func() { results <- control.Serve(internal) }()
+	}
+	slog.Info("http listening", "address", publicListener.Addr().String())
+	go func() { results <- public.Serve(publicListener) }()
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-results:
+	}
+	cancelRequests()
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	grpcDone := make(chan struct{})
+	if control != nil {
+		go func() { stopControl(control, 10*time.Second); close(grpcDone) }()
+	} else {
+		close(grpcDone)
+	}
+	if err := public.Shutdown(shutdown); err != nil {
+		serveErr = errors.Join(serveErr, err, public.Close())
+	}
+	<-grpcDone
+	return serveErr
+}
+
+func stopControl(control *grpc.Server, grace time.Duration) {
+	timer := time.AfterFunc(grace, control.Stop)
+	defer timer.Stop()
+	control.GracefulStop()
 }
 
 func main() {

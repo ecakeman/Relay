@@ -2,16 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,93 +53,7 @@ func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "UP"}) })
 	mux.HandleFunc("POST /v1/chat/completions", s.chat)
-	internal := http.NewServeMux()
-	internal.HandleFunc("PUT /internal/keys/{id}", s.keys)
-	internal.HandleFunc("PUT /internal/models/{alias}", s.models)
-	internal.HandleFunc("GET /internal/usage", s.usagePage)
-	expected := sha256.Sum256([]byte(s.cfg.Token))
-	mux.Handle("/internal/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		provided := sha256.Sum256([]byte(r.Header.Get("X-Internal-Token")))
-		if subtle.ConstantTimeCompare(expected[:], provided[:]) != 1 {
-			problem(w, 401, "internal authentication required")
-			return
-		}
-		internal.ServeHTTP(w, r)
-	}))
 	return mux
-}
-func readState(r *http.Request, dst any) error {
-	b, err := limited(r.Body, 16<<10)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(b, dst)
-}
-func syncResult(w http.ResponseWriter, err error) {
-	if errors.Is(err, errConflict) {
-		problem(w, 409, "revision conflicts with current state")
-		return
-	}
-	if err != nil {
-		problem(w, 503, "gateway state unavailable")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-func (s *server) keys(w http.ResponseWriter, r *http.Request) {
-	var dto struct {
-		KeyID     int64  `json:"keyId"`
-		UserID    int64  `json:"userId"`
-		ProjectID string `json:"projectId"`
-		KeyHash   string `json:"keyHash"`
-		Enabled   *bool  `json:"enabled"`
-		Version   int64  `json:"version"`
-	}
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || readState(r, &dto) != nil || id != dto.KeyID || id < 1 || dto.UserID < 1 || dto.ProjectID == "" || len(dto.ProjectID) > 128 || dto.Version < 1 || dto.Enabled == nil {
-		problem(w, 400, "invalid key revision")
-		return
-	}
-	digest, err := hex.DecodeString(dto.KeyHash)
-	if err != nil || len(digest) != sha256.Size {
-		problem(w, 400, "invalid key hash")
-		return
-	}
-	syncResult(w, s.db.syncKey(keyState{KeyID: id, UserID: dto.UserID, ProjectID: dto.ProjectID, KeyHash: dto.KeyHash, Enabled: *dto.Enabled, Version: dto.Version}))
-}
-func (s *server) models(w http.ResponseWriter, r *http.Request) {
-	alias := r.PathValue("alias")
-	var dto struct {
-		Enabled *bool `json:"enabled"`
-		Version int64 `json:"version"`
-	}
-	if !identifier.MatchString(alias) || readState(r, &dto) != nil || dto.Enabled == nil || dto.Version < 1 {
-		problem(w, 400, "invalid model revision")
-		return
-	}
-	syncResult(w, s.db.syncModel(alias, modelState{*dto.Enabled, dto.Version}))
-}
-func (s *server) usagePage(w http.ResponseWriter, r *http.Request) {
-	after := int64(0)
-	limit := 100
-	var err error
-	q := r.URL.Query()
-	if q.Has("after") {
-		after, err = strconv.ParseInt(q.Get("after"), 10, 64)
-	}
-	if err == nil && q.Has("limit") {
-		limit, err = strconv.Atoi(q.Get("limit"))
-	}
-	if err != nil || after < 0 || limit < 1 || limit > 1000 {
-		problem(w, 400, "after must be nonnegative and limit must be 1 to 1000")
-		return
-	}
-	p, err := s.db.page(after, limit)
-	if err != nil {
-		problem(w, 503, "usage journal unavailable")
-		return
-	}
-	writeJSON(w, 200, p)
 }
 
 func (s *server) chat(w http.ResponseWriter, r *http.Request) {

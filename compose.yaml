@@ -65,6 +65,7 @@ services:
     restart: unless-stopped
     environment:
       GATEWAY_ADDR: ':8081'
+      GATEWAY_GRPC_ADDR: ':9090'
       GATEWAY_DB: /data/gateway.db
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?run scripts/init_env.py}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://mock:8090}
@@ -85,14 +86,16 @@ services:
       timeout: 3s
       retries: 15
   platform:
-    build: ./platform
+    build:
+      context: .
+      dockerfile: platform/Dockerfile
     restart: unless-stopped
     environment:
       JDBC_URL: jdbc:postgresql://postgres:5432/relay
       DB_USER: ${DB_USER:-relay}
       DB_PASSWORD: ${DB_PASSWORD:?run scripts/init_env.py}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      GATEWAY_URL: http://gateway:8081
+      GATEWAY_GRPC_TARGET: gateway:9090
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?run scripts/init_env.py}
       ADMIN_EMAIL: ${ADMIN_EMAIL:?run scripts/init_env.py}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?run scripts/init_env.py}

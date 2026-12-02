@@ -13,6 +13,8 @@ import dev.relay.platform.security.SessionUser;
 import dev.relay.platform.shared.Secrets;
 import dev.relay.platform.sync.GatewayClient;
 import dev.relay.platform.sync.GatewaySync;
+import dev.relay.gateway.v1.KeyState;
+import io.grpc.Status;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -25,7 +27,6 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.server.ResponseStatusException;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -169,7 +170,7 @@ class PlatformBusinessIntegrationTest {
     void syncRetryRotationAndDeleteRetainOnlyLatestSecretHash() throws Exception {
         var user = register();
         String token = user.get("token").asText();
-        doThrow(new ResourceAccessException("test disconnect")).when(gateway).putKey(any());
+        doThrow(Status.UNAVAILABLE.asRuntimeException()).when(gateway).putKey(any());
         var created =
                 call(
                         HttpMethod.POST,
@@ -199,15 +200,15 @@ class PlatformBusinessIntegrationTest {
         assertThat(rotated.get("secret").asText()).isNotEqualTo(secret);
         call(HttpMethod.POST, "/api/keys/" + id + "/disable", token, null, 200);
         call(HttpMethod.DELETE, "/api/keys/" + id, token, null, 200);
-        var states = ArgumentCaptor.forClass(GatewayClient.KeyState.class);
+        var states = ArgumentCaptor.forClass(KeyState.class);
         verify(gateway, times(4)).putKey(states.capture());
         assertThat(states.getAllValues())
-                .extracting(GatewayClient.KeyState::enabled)
+                .extracting(KeyState::getEnabled)
                 .containsExactly(true, true, false, false);
         assertThat(states.getAllValues())
-                .extracting(GatewayClient.KeyState::version)
+                .extracting(KeyState::getVersion)
                 .containsExactly(1L, 2L, 3L, 4L);
-        assertThat(states.getAllValues().get(1).keyHash())
+        assertThat(states.getAllValues().get(1).getKeyHash())
                 .isEqualTo(Secrets.hash(rotated.get("secret").asText()));
         assertThat(call(HttpMethod.GET, "/api/keys", token, null, 200).get("total").asInt())
                 .isZero();
@@ -247,9 +248,9 @@ class PlatformBusinessIntegrationTest {
                 .putKey(
                         argThat(
                                 state ->
-                                        state.keyId() == keyId
-                                                && state.version() == 2
-                                                && !state.enabled()));
+                                        state.getKeyId() == keyId
+                                                && state.getVersion() == 2
+                                                && !state.getEnabled()));
         call(HttpMethod.POST, "/api/admin/keys/" + keyId + "/disable", manager, null, 200);
         call(
                 HttpMethod.PUT,
@@ -261,9 +262,9 @@ class PlatformBusinessIntegrationTest {
                 .putKey(
                         argThat(
                                 state ->
-                                        state.keyId() == keyId
-                                                && state.version() == 4
-                                                && !state.enabled()));
+                                        state.getKeyId() == keyId
+                                                && state.getVersion() == 4
+                                                && !state.getEnabled()));
         call(HttpMethod.GET, "/api/me", token, null, 401);
     }
 

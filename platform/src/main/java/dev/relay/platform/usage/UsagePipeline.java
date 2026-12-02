@@ -2,16 +2,11 @@ package dev.relay.platform.usage;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import dev.relay.platform.sync.GatewayClient;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
-
-import java.net.http.HttpClient;
-import java.time.Duration;
 
 @Component
 @ConditionalOnProperty(
@@ -23,39 +18,24 @@ class UsagePipeline {
     private final UsageInbox inbox;
     private final UsagePublisher publisher;
     private final JdbcTemplate db;
-    private final RestClient gateway;
+    private final GatewayClient gateway;
 
     UsagePipeline(
             UsageInbox inbox,
             UsagePublisher publisher,
             JdbcTemplate db,
-            RestClient.Builder builder,
-            @Value("${relay.gateway-url:${GATEWAY_URL:http://gateway:8081}}") String url,
-            @Value("${relay.internal-token:${INTERNAL_TOKEN:}}") String token) {
+            GatewayClient gateway) {
         this.inbox = inbox;
         this.publisher = publisher;
         this.db = db;
-        var transport =
-                new JdkClientHttpRequestFactory(
-                        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build());
-        transport.setReadTimeout(Duration.ofSeconds(5));
-        gateway =
-                builder.baseUrl(url)
-                        .requestFactory(transport)
-                        .defaultHeader("X-Internal-Token", token)
-                        .build();
+        this.gateway = gateway;
     }
 
     @Scheduled(fixedDelayString = "${relay.usage.collect-delay-ms:1500}")
     public void collect() {
         try {
             long after = inbox.cursor();
-            var page =
-                    gateway.get()
-                            .uri("/internal/usage?after={after}&limit=100", after)
-                            .retrieve()
-                            .body(UsageInbox.Page.class);
-            inbox.collect(after, page);
+            inbox.collect(after, gateway.readUsagePage(after, 100));
         } catch (Exception ex) {
             String error = reason(ex);
             db.update(

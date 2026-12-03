@@ -128,38 +128,7 @@ func TestStreamCheckpointFailure(t *testing.T) {
 		t.Fatalf("HTTP %d body %s page %+v, err %v", code, body, p, err)
 	}
 	r := p.Items[0]
-	if r.Status != "FAILED" || r.Source != "PARTIAL" || r.Input == nil || *r.Input != 3 || len(r.Attempts) != 1 || r.Attempts[0].Code != 503 {
+	if r.Status != "FAILED" || r.Source != "PARTIAL" || r.Input == nil || *r.Input != 3 || len(r.Attempts) != 1 || r.Attempts[0].Code != 200 || r.Attempts[0].Error == nil || *r.Attempts[0].Error != journalUnavailable {
 		t.Fatalf("incorrect failed checkpoint evidence: %+v", r)
-	}
-}
-
-func TestUncertainUpstreamFailureNeverFallsBack(t *testing.T) {
-	for _, tc := range []struct {
-		name, body string
-		truncated  bool
-	}{
-		{"cost without tokens", `{"usage":{"cost":{"total_cost":0.25}}}`, false},
-		{"truncated response", `{"usage":`, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var calls atomic.Int32
-			f := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				if tc.truncated {
-					w.Header().Set("Content-Length", "512")
-				}
-				w.WriteHeader(503)
-				fmt.Fprint(w, tc.body)
-			}), time.Second, 10)
-			f.enable(t)
-			code, _ := f.chat(t, fixtureKey, "relay-chat", "unknown upstream charges", false)
-			p, err := f.store.page(0, 1)
-			if code != 503 || calls.Load() != 1 || err != nil || len(p.Items) != 1 || len(p.Items[0].Attempts) != 1 {
-				t.Fatalf("HTTP %d, upstream calls %d, page %+v, err %v", code, calls.Load(), p, err)
-			}
-			if !tc.truncated && (p.Items[0].Cost == nil || p.Items[0].Cost.String() != "0.25") {
-				t.Fatal("lost upstream cost evidence")
-			}
-		})
 	}
 }

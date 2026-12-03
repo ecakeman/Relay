@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,20 +45,33 @@ func setup(t *testing.T, upstream http.Handler, timeout time.Duration, rate int)
 
 func setupWithLimiter(t *testing.T, upstream http.Handler, timeout time.Duration, rate int, limiter RateLimiter) *fixture {
 	t.Helper()
+	u := httptest.NewServer(upstream)
+	t.Cleanup(u.Close)
+	providers := make(map[string]provider)
+	for _, name := range []string{"openai", "anthropic"} {
+		providers[name] = testChannel(t, name, u.URL)
+	}
+	return setupWithProviders(t, providers, timeout, rate, limiter)
+}
+
+func testChannel(t *testing.T, name, base string) *channel {
+	t.Helper()
+	client := providerClient(true)
+	t.Cleanup(client.CloseIdleConnections)
+	return &channel{name: name, base: base, key: "test-provider-key", client: client}
+}
+
+func setupWithProviders(t *testing.T, providers map[string]provider, timeout time.Duration, rate int, limiter RateLimiter) *fixture {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "gateway.db")
 	db, err := openStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.db.Close() })
-	u := httptest.NewServer(upstream)
-	t.Cleanup(u.Close)
 	open := route{Provider: "openai", Model: "mock-gpt"}
 	ant := route{Provider: "anthropic", Model: "mock-claude"}
-	cfg := config{Token: fixtureToken, Timeout: timeout, Rate: rate, Routes: map[string][]route{"relay-chat": {open, ant}, "relay-messages": {ant, open}}, Providers: map[string]provider{}}
-	for _, p := range []string{"openai", "anthropic"} {
-		cfg.Providers[p] = &channel{name: p, base: u.URL, key: "test-provider-key", client: u.Client()}
-	}
+	cfg := config{Token: fixtureToken, Timeout: timeout, Rate: rate, Routes: map[string][]route{"relay-chat": {open, ant}, "relay-messages": {ant, open}}, Providers: providers}
 	srv := httptest.NewServer(newServer(cfg, db, limiter).handler())
 	t.Cleanup(srv.Close)
 	control, err := newControlServer(db, fixtureToken, "", "")
@@ -265,15 +279,15 @@ func TestProviderProtocolsAndUsage(t *testing.T) {
 	}
 }
 
-func TestFallbackAndUpstreamErrors(t *testing.T) {
+func TestMockPrimaryErrorAndInterruptedStream(t *testing.T) {
 	f := setup(t, mockHandler(), 2*time.Second, 30)
 	f.enable(t)
-	code, _ := f.chat(t, fixtureKey, "relay-chat", "[fixture:fallback]", false)
-	if code != 200 {
+	code, _ := f.chat(t, fixtureKey, "relay-chat", "[fixture:primary-503]", false)
+	if code != 503 {
 		t.Fatal(code)
 	}
-	code, _ = f.chat(t, fixtureKey, "relay-chat", "[fixture:error]", false)
-	if code != 503 {
+	code, _ = f.chat(t, fixtureKey, "relay-messages", "[fixture:primary-503]", false)
+	if code != 200 {
 		t.Fatal(code)
 	}
 	code, b := f.chat(t, fixtureKey, "relay-chat", "[fixture:interrupt]", true)
@@ -285,14 +299,18 @@ func TestFallbackAndUpstreamErrors(t *testing.T) {
 		t.Fatal(p)
 	}
 	first, second, third := p.Items[0], p.Items[1], p.Items[2]
-	if first.Provider != "anthropic" || first.Source != "REPORTED" || len(first.Attempts) != 2 || first.Attempts[0].Code != 503 || first.Attempts[1].Code != 200 || second.Status != "FAILED" || len(second.Attempts) != 2 || second.Input != nil || third.Status != "FAILED" || len(third.Attempts) != 1 {
+	if first.Provider != "openai" || first.Status != "FAILED" || len(first.Attempts) != 1 || first.Attempts[0].Code != 503 || second.Provider != "anthropic" || second.Source != "REPORTED" || len(second.Attempts) != 1 || third.Status != "FAILED" || len(third.Attempts) != 1 {
 		t.Fatal(p)
 	}
 }
 
 func TestTimeoutAndClientCancellation(t *testing.T) {
 	cancelled := make(chan bool, 2)
+	var secondCalls atomic.Int32
 	up := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/messages" {
+			secondCalls.Add(1)
+		}
 		var req chatInput
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if req.Stream {
@@ -333,7 +351,7 @@ func TestTimeoutAndClientCancellation(t *testing.T) {
 	for {
 		p := f.records(t, 0, 5)
 		if len(p.Items) == 2 {
-			if p.Items[0].Status != "TIMEOUT" || p.Items[1].Status != "CANCELLED" || len(p.Items[1].Attempts) != 1 {
+			if p.Items[0].Status != "TIMEOUT" || len(p.Items[0].Attempts) != 1 || p.Items[1].Status != "CANCELLED" || len(p.Items[1].Attempts) != 1 || secondCalls.Load() != 0 {
 				t.Fatal(p)
 			}
 			break

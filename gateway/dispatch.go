@@ -96,6 +96,12 @@ func (s *server) dispatch(ctx context.Context, rec *record, req chatRequest, rep
 		*rec = next
 		last = ch.call(ctx, rt, req.input, req.body, streamCallbacks{emit: reply.emit, checkpoint: s.streamCheckpoint(rec)})
 		_, code, reason := classify(ctx, last)
+		if last.upstreamStatus != 0 {
+			code = last.upstreamStatus
+			if last.message != "" {
+				reason = last.message
+			}
+		}
 		ended := time.Now().UTC()
 		a := &rec.Attempts[len(rec.Attempts)-1]
 		a.Ended, a.Code, a.usage, a.Model = &ended, code, last.usage, last.model
@@ -103,7 +109,7 @@ func (s *server) dispatch(ctx context.Context, rec *record, req chatRequest, rep
 			a.Error = &reason
 		}
 		rec.usage, rec.UpstreamModel = last.usage, last.model
-		if !last.retry || reply.started || ctx.Err() != nil {
+		if !last.failedToConnect || reply.started || ctx.Err() != nil {
 			break
 		}
 	}

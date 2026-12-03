@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -34,12 +36,13 @@ type channel struct {
 }
 type outcome struct {
 	usage
-	model      string
-	response   json.RawMessage
-	code       int
-	message    string
-	retry      bool
-	retryAfter time.Duration
+	model           string
+	response        json.RawMessage
+	code            int
+	upstreamStatus  int
+	message         string
+	failedToConnect bool
+	retryAfter      time.Duration
 }
 type emitFunc func(json.RawMessage) error
 type streamCallbacks struct {
@@ -184,6 +187,8 @@ func (ch *channel) request(ctx *schemas.BifrostContext, route route, in chatInpu
 	if err != nil {
 		return nil, err
 	}
+	// A billable POST must not be replayed by the HTTP transport.
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	if in.Stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -197,6 +202,43 @@ func (ch *channel) request(ctx *schemas.BifrostContext, route route, in chatInpu
 	return req, nil
 }
 
+type upstreamConnectTrace struct {
+	requested   atomic.Bool
+	mayHaveSent atomic.Bool
+	tlsError    atomic.Pointer[error]
+}
+
+func (t *upstreamConnectTrace) hooks() *httptrace.ClientTrace {
+	markUsed := func() { t.mayHaveSent.Store(true) }
+	return &httptrace.ClientTrace{
+		GetConn:              func(string) { t.requested.Store(true) },
+		GotConn:              func(httptrace.GotConnInfo) { markUsed() },
+		WroteHeaders:         markUsed,
+		WroteRequest:         func(httptrace.WroteRequestInfo) { markUsed() },
+		GotFirstResponseByte: markUsed,
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err != nil {
+				t.tlsError.Store(&err)
+			}
+		},
+	}
+}
+
+func (t *upstreamConnectTrace) failedBeforeDispatch(err error) bool {
+	// A reused connection may have sent the request even when no response came back.
+	if !t.requested.Load() || t.mayHaveSent.Load() {
+		return false
+	}
+	var dns *net.DNSError
+	var op *net.OpError
+	if errors.As(err, &dns) || errors.As(err, &op) && op.Op == "dial" {
+		return true
+	}
+	// A detached connection attempt can finish after the request. Match the actual error.
+	handshake := t.tlsError.Load()
+	return handshake != nil && errors.Is(err, *handshake)
+}
+
 func (ch *channel) call(parent context.Context, route route, in chatInput, data []byte, stream streamCallbacks) outcome {
 	o := outcome{usage: usage{Source: "MISSING"}, model: route.Model}
 	ctx, cancel := schemas.NewBifrostContextWithCancel(parent)
@@ -207,34 +249,23 @@ func (ch *channel) call(parent context.Context, route route, in chatInput, data 
 		o.message = "unsupported chat request for upstream protocol"
 		return o
 	}
-	// Once a connection is acquired, a transport error may have happened after
-	// the upstream processed the request. Only retry a proven pre-dispatch failure.
-	var connected atomic.Bool
-	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
-	resp, err := ch.client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	var trace upstreamConnectTrace
+	resp, err := ch.client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace.hooks())))
 	if err != nil {
 		o.code = 502
 		o.message = "upstream connection failed"
-		o.retry = !connected.Load() && parent.Err() == nil
+		o.failedToConnect = resp == nil && parent.Err() == nil && trace.failedBeforeDispatch(err)
 		return o
 	}
 	defer resp.Body.Close()
+	o.upstreamStatus = resp.StatusCode
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		o.code = resp.StatusCode
 		if o.code < 400 {
 			o.code = 502
 		}
 		o.message = fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode)
-		b, readErr := limited(resp.Body, 1<<20)
-		var body struct {
-			Usage *wireUsage `json:"usage"`
-		}
-		if json.Unmarshal(b, &body) == nil {
-			o.observe(body.Usage, ch.name)
-		}
-		// A truncated error can hide metering, and an explicit cost is evidence
-		// of handling even when the upstream omits token counts.
-		o.retry = (resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500) && readErr == nil && o.Source == "MISSING" && o.Cost == nil
+		o.observeErrorBody(resp.Body, ch.name)
 		return o
 	}
 	if in.Stream {
@@ -297,6 +328,65 @@ func (ch *channel) call(parent context.Context, route route, in chatInput, data 
 	}
 	o.code = 200
 	return o
+}
+
+// An error envelope can break after a complete usage field has already arrived.
+func (o *outcome) observeErrorBody(body io.Reader, protocol string) {
+	data, _ := io.ReadAll(io.LimitReader(body, 1<<20))
+	var envelope struct {
+		Usage *wireUsage `json:"usage"`
+	}
+	if json.Unmarshal(data, &envelope) == nil {
+		o.observe(envelope.Usage, protocol)
+		return
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return
+		}
+		if key == "usage" {
+			o.observe(delimitedUsage(decoder, data), protocol)
+			return
+		}
+		var ignored json.RawMessage
+		if decoder.Decode(&ignored) != nil {
+			return
+		}
+	}
+}
+
+// Decode through the last member with an observed JSON delimiter. A numeric
+// suffix at EOF could be only the first digits of the actual count or cost.
+func delimitedUsage(decoder *json.Decoder, data []byte) *wireUsage {
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	start := decoder.InputOffset() - 1
+	end := start + 1
+	for decoder.More() {
+		if _, err := decoder.Token(); err != nil {
+			break
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			break
+		}
+		position := decoder.InputOffset()
+		suffix := bytes.TrimLeft(data[position:], " \t\r\n")
+		if len(suffix) == 0 || suffix[0] != ',' && suffix[0] != '}' {
+			break
+		}
+		end = position
+	}
+	var usage wireUsage
+	fields := append(bytes.Clone(data[start:end]), '}')
+	_ = json.Unmarshal(fields, &usage)
+	return &usage
 }
 
 func publicBody(b []byte, alias string) (json.RawMessage, error) {

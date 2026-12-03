@@ -135,6 +135,7 @@ class Case:
     stream: bool = False
     metering: str = "REPORTED"
     http: int = 200
+    connection_refused: bool = False
 
 
 def send_chat(api, secret, case):
@@ -206,13 +207,18 @@ def reconcile(api, token, user_id, key_id, cases, start_balance):
         check(event["model"] == case.model and event["usageStatus"] == case.metering and event["httpStatus"] == case.http, f"Incorrect event for {label}")
         check(event["status"] == ("SUCCESS" if case.http == 200 else "FAILED"), f"Incorrect request status for {label}")
         attempts = event["attempts"]
-        if case.prompt == "[fixture:fallback]":
-            check([a["httpStatus"] for a in attempts] == [503, 200] and event["provider"] == "anthropic", "Fallback attempt trail is incorrect")
-        elif case.http != 200:
-            check([a["httpStatus"] for a in attempts] == [503, 503], "Failed attempts were not preserved")
+        metering_fields = ("inputTokens", "outputTokens", "totalTokens", "upstreamCost")
+        if case.connection_refused:
+            check([(a["provider"], a["httpStatus"]) for a in attempts] == [("openai", 502), ("anthropic", 200)], "Connection-refused attempt trail is incorrect")
+            first, second = attempts
+            check(first["error"] and first["usageStatus"] == "MISSING" and all(first[k] is None for k in metering_fields), "Incorrect evidence for connection refusal")
+            check(event["provider"] == "anthropic" and all(second[k] == event[k] for k in (*metering_fields, "usageStatus")), "Fallback usage differs from the successful attempt")
         else:
             want = "openai" if case.model == "relay-chat" else "anthropic"
-            check(event["provider"] == want and len(attempts) == 1, "Wrong provider route")
+            check(event["provider"] == want and [(a["provider"], a["httpStatus"]) for a in attempts] == [(want, case.http)], f"Wrong attempt trail for {label}")
+            if case.http == 503:
+                check(attempts[0]["error"] and attempts[0]["usageStatus"] == "MISSING", "Missing upstream 503 evidence")
+                check(all(row[k] is None for row in (attempts[0], event) for k in metering_fields), "Complete 503 acquired token or cost evidence")
         if case.metering != "REPORTED":
             check(entry["status"] == "NEEDS_REVIEW" and ident not in ledger_by_id, "Unconfirmed usage generated a charge")
             if case.metering == "MISSING":
@@ -254,9 +260,9 @@ def standard(api, admin):
     start_balance = api.get("/api/account", token)["balance"]
     check(start_balance == initial + Decimal("1.234567"), "Admin adjustment did not change balance by the expected amount")
     cases = [Case("relay-chat", "ping"), Case("relay-chat", "stream", True), Case("relay-messages", "messages"),
-             Case("relay-messages", "stream messages", True), Case("relay-chat", "[fixture:fallback]"),
+             Case("relay-messages", "stream messages", True), Case("relay-chat", "[fixture:primary-503]", metering="MISSING", http=503),
              Case("relay-chat", "[fixture:missing]", True, "MISSING"), Case("relay-chat", "[fixture:partial]", True, "PARTIAL"),
-             Case("relay-messages", "[fixture:zero]", False), Case("relay-chat", "[fixture:error]", False, "MISSING", 503)]
+             Case("relay-messages", "[fixture:zero]", False), Case("relay-messages", "[fixture:error]", metering="MISSING", http=503)]
     calls = {send_chat(api, key["secret"], case): case for case in cases}
     check(len(calls) == len(cases), "Multiple HTTP calls shared a request ID")
     charged = reconcile(api, token, owner, key["id"], calls, start_balance)
@@ -271,7 +277,18 @@ def standard(api, admin):
     api.post(f"/api/admin/usage/{ident}/replay", admin, expected=(202,))
     drain(api, admin, after=before_replay)
     check(reconcile(api, token, owner, key["id"], calls, start_balance) == charged, "Replay changed total")
-    print(f"PASS {len(calls)} logical requests, both providers/consumers, SSE, fallback, usage quality, isolation, ledger/bills, replay. Credits charged {charged:.6f}.", flush=True)
+    print(f"PASS {len(calls)} logical requests, both providers/consumers, SSE, single-attempt upstream 503s, usage quality, isolation, ledger/bills, replay. Credits charged {charged:.6f}.", flush=True)
+
+
+def check_connect_fallback(api):
+    user = new_user(api)
+    token = user["token"]
+    key = new_key(api, token, "connect-refused")
+    balance = api.get("/api/account", token)["balance"]
+    case = Case("relay-chat", "ping", connection_refused=True)
+    request_id = send_chat(api, key["secret"], case)
+    charged = reconcile(api, token, user["user"]["id"], key["id"], {request_id: case}, balance)
+    print(f"PASS {request_id}: connection refused before dispatch, Anthropic succeeded, one ledger charge of {charged:.6f} Credits.", flush=True)
 
 
 def compose(*args, output=False):
@@ -354,12 +371,17 @@ def main():
     cfg = settings()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=cfg.get("RELAY_BASE_URL", "http://127.0.0.1:" + cfg.get("RELAY_PORT", "18740")))
-    parser.add_argument("--recovery", action="store_true", help="Exercise local platform, gateway, Redis and RabbitMQ outages in sequence")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--recovery", action="store_true", help="Exercise local platform, gateway, Redis and RabbitMQ outages in sequence")
+    modes.add_argument("--check-connect-fallback", action="store_true", help="Check one request with OpenAI configured at a closed local port and Anthropic at the local mock")
     args = parser.parse_args()
     check(cfg.get("ADMIN_EMAIL") and cfg.get("ADMIN_PASSWORD"), "Set ADMIN_EMAIL/ADMIN_PASSWORD or initialize the project .env")
     for name in ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"):
         check(urlsplit(cfg.get(name, "http://mock:8090")).hostname in ("mock", "127.0.0.1", "localhost", "::1"), "E2E tests require the local deterministic mock upstreams")
     api = API(args.base_url)
+    if args.check_connect_fallback:
+        check_connect_fallback(api)
+        return
     if args.recovery:
         entry = urlsplit(api.base)
         check(entry.hostname in ('127.0.0.1', 'localhost', '::1'), 'Recovery needs the local Compose project')

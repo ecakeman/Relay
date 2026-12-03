@@ -124,6 +124,7 @@ func providerClient(allowPrivate bool) *http.Client {
 			if err != nil {
 				return nil, err
 			}
+			var dialErr error
 			for _, ip := range ips {
 				if !ip.IP.IsGlobalUnicast() || ip.IP.IsPrivate() || ip.IP.IsLoopback() || ip.IP.IsLinkLocalUnicast() {
 					continue
@@ -132,8 +133,12 @@ func providerClient(allowPrivate bool) *http.Client {
 				if err == nil {
 					return conn, nil
 				}
+				dialErr = err
 			}
-			return nil, errors.New("no reachable public upstream address")
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			return nil, errors.New("no public upstream address")
 		}
 	}
 	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

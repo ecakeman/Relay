@@ -65,7 +65,7 @@ func serveMock(name string, w http.ResponseWriter, r *http.Request) {
 	}
 	prompt := input.String()
 	text := "Echo: " + mockText(req.Messages[len(req.Messages)-1].Content)
-	if strings.Contains(prompt, "[fixture:error]") || name == "openai" && strings.Contains(prompt, "[fixture:fallback]") {
+	if strings.Contains(prompt, "[fixture:error]") || name == "openai" && strings.Contains(prompt, "[fixture:primary-503]") {
 		problem(w, 503, "fixture upstream unavailable")
 		return
 	}

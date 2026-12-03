@@ -86,6 +86,8 @@ GitHub Actions 对 `push`、`pull_request` 和手动触发运行四个独立 Ubu
 
 GitHub 托管记录显示，`main` 提交 `165f5b997014ee12ef8fbf72ab5f28ac32a10fcb` 的 `gateway`、`platform`、`frontend` 和 `integration` 四项于 2026-12-03 全部成功。每次推送的验证结果按该次提交号查询。[基线运行 47125452327](https://github.com/ecakeman/Relay/actions/runs/47125452327) · [main 的 CI 运行记录](https://github.com/ecakeman/Relay/actions/workflows/ci.yml?query=branch%3Amain)
 
+本轮代码质量改进的实现提交为 `4dc694810a0f656f9a716bbf41261277fb980e8d`。GitHub 托管运行 `47141504897` 的 `gateway`、`platform`、`frontend`、`integration` 四项均已成功，含双网关与 Chromium 整栈验收。[实现提交](https://github.com/ecakeman/Relay/commit/4dc694810a0f656f9a716bbf41261277fb980e8d) · [本轮运行 47141504897](https://github.com/ecakeman/Relay/actions/runs/47141504897)
+
 另用本机没有缓存的 `redis:7.4.2-bookworm` 镜像执行了 Go 租约测试。Docker 首次拉取并启动实例，测试取得容器 ID、连接随机端口并通过了续租与释放检查。结束时临时容器和本次下载的镜像标签均已清理。
 
 ## 基线修改文件清单

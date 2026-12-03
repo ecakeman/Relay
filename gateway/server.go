@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -13,154 +17,387 @@ import (
 	"github.com/google/uuid"
 )
 
-type server struct {
-	cfg     config
-	db      chatJournal
-	limiter RateLimiter
+type upstreamClient interface {
+	Do(*http.Request) (*http.Response, error)
+}
+type operation struct{ protocol, name, suffix string }
+type modelInput struct {
+	model, previous string
+	stream, tools   bool
+	body            map[string]json.RawMessage
 }
 
-func newServer(cfg config, db chatJournal, limiter RateLimiter) *server {
-	return &server{cfg: cfg, db: db, limiter: limiter}
+func parseInput(w http.ResponseWriter, r *http.Request, op operation) (modelInput, error) {
+	var in modelInput
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
+	if err != nil {
+		return in, err
+	}
+	if err = json.Unmarshal(b, &in.body); err != nil || in.body == nil {
+		return in, errors.New("invalid JSON")
+	}
+	if err = json.Unmarshal(in.body["model"], &in.model); err != nil || in.model == "" || len(in.model) > 255 {
+		return in, errors.New("model is required")
+	}
+	if v := in.body["stream"]; v != nil {
+		if err = json.Unmarshal(v, &in.stream); err != nil {
+			return in, errors.New("invalid stream flag")
+		}
+	}
+	if v := in.body["tools"]; v != nil {
+		var tools []json.RawMessage
+		if err = json.Unmarshal(v, &tools); err != nil {
+			return in, errors.New("invalid tools")
+		}
+		in.tools = len(tools) > 0
+	}
+	if op.protocol == "responses" {
+		if raw := in.body["previous_response_id"]; raw != nil {
+			if err = json.Unmarshal(raw, &in.previous); err != nil || len(in.previous) > 256 {
+				return in, errors.New("invalid response reference")
+			}
+		}
+		if raw := in.body["conversation"]; len(raw) > 0 && string(raw) != "null" {
+			return in, errors.New("stored conversation references are unsupported")
+		}
+		var items []struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(in.body["input"], &items)
+		for _, i := range items {
+			switch i.Type {
+			case "item_reference":
+				return in, errors.New("stored item references are unsupported")
+			case "function_call_output", "function_call":
+				in.tools = true
+			}
+		}
+	}
+	if op.protocol == "chat" || op.protocol == "messages" {
+		var messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		_ = json.Unmarshal(in.body["messages"], &messages)
+		for _, m := range messages {
+			if m.Role == "tool" {
+				in.tools = true
+			}
+			var parts []struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(m.Content, &parts)
+			for _, part := range parts {
+				if part.Type == "tool_use" || part.Type == "tool_result" {
+					in.tools = true
+				}
+			}
+		}
+	}
+	return in, nil
 }
 
-func (s *server) handler() http.Handler {
+func (in modelInput) capable(m mapping) bool {
+	return (!in.stream || slices.Contains(m.Capabilities, "stream")) && (!in.tools || slices.Contains(m.Capabilities, "tools")) && (in.previous == "" || slices.Contains(m.Capabilities, "stateful"))
+}
+
+func writeJSON(w http.ResponseWriter, code int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func localError(w http.ResponseWriter, protocol string, status int, code string) {
+	err := map[string]string{"type": code, "message": strings.ReplaceAll(code, "_", " ")}
+	if protocol == "messages" {
+		writeJSON(w, status, map[string]any{"type": "error", "error": err})
+	} else {
+		writeJSON(w, status, map[string]any{"error": err})
+	}
+}
+
+func (g *gateway) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", s.health)
-	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		v := g.view.Load()
+		if v == nil || g.coord.db.Ping(r.Context()).Err() != nil {
+			localError(w, "", 503, "not_ready")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"status": "ready", "version": v.version, "instance_id": g.instance})
+	})
+	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Relay-Request-Id", uuid.NewString())
+		view := g.view.Load()
+		if view == nil {
+			localError(w, "", 503, "not_ready")
+			return
+		}
+		if _, ok := view.authenticate(r.Header); !ok {
+			localError(w, "", 401, "invalid_api_key")
+			return
+		}
+		names := make([]string, 0, len(view.models))
+		for name := range view.models {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		rows := make([]map[string]any, 0, len(names))
+		for _, name := range names {
+			rows = append(rows, map[string]any{"id": name, "object": "model", "created": 0, "owned_by": "relay"})
+		}
+		writeJSON(w, 200, map[string]any{"object": "list", "data": rows})
+	})
+	for _, op := range []operation{{"chat", "generate", "/chat/completions"}, {"responses", "generate", "/responses"}, {"messages", "generate", "/messages"}, {"messages", "count_tokens", "/messages/count_tokens"}} {
+		mux.HandleFunc("POST /v1"+op.suffix, func(w http.ResponseWriter, r *http.Request) { g.serveModel(w, r, op) })
+	}
 	return mux
 }
 
-func (s *server) health(w http.ResponseWriter, r *http.Request) {
-	if err := s.limiter.Ping(r.Context()); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "DOWN", "redis": "unavailable"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "UP", "redis": "up"})
-}
-
-func writeJSON(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		slog.Debug("client JSON write failed", "error", err)
-	}
-}
-
-type gatewayError struct {
-	Message string `json:"message"`
-	Type    string `json:"type"`
-}
-
-type gatewayErrorResponse struct {
-	Error gatewayError `json:"error"`
-}
-
-func errorBody(msg string) gatewayErrorResponse {
-	return gatewayErrorResponse{Error: gatewayError{Message: msg, Type: "relay_error"}}
-}
-
-func problem(w http.ResponseWriter, code int, msg string) { writeJSON(w, code, errorBody(msg)) }
-
-type chatRequest struct {
-	input chatInput
-	body  []byte
-	err   error
-}
-
-func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
-	start := time.Now().UTC()
+func (g *gateway) serveModel(w http.ResponseWriter, r *http.Request, op operation) {
 	id := uuid.NewString()
-	w.Header().Set("X-Request-ID", id)
-	scheme, key, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" || strings.ContainsAny(key, " \t\r\n") {
-		problem(w, http.StatusUnauthorized, "invalid API key")
+	w.Header().Set("X-Relay-Request-Id", id)
+	v := g.view.Load()
+	if v == nil {
+		localError(w, op.protocol, 503, "not_ready")
 		return
 	}
-	var req chatRequest
-	req.body, req.err = limited(r.Body, 4<<20)
-	if req.err == nil {
-		req.err = json.Unmarshal(req.body, &req.input)
+	key, ok := v.authenticate(r.Header)
+	if !ok {
+		localError(w, op.protocol, 401, "invalid_api_key")
+		return
 	}
-	keyState, modelEnabled, err := s.db.authorize(key, req.input.Model)
+	rec := requestRecord{envelope: eventHeader("request_finished", g.instance), RequestID: id, MemberID: key.MemberID, KeyID: key.ID, Started: time.Now().UTC(), Protocol: op.protocol, Operation: op.name, ConfigVersion: v.version}
+	defer func() {
+		if err := g.journal.finish(rec); err != nil {
+			slog.Error("request journal write failed", "request_id", id)
+		}
+	}()
+	reject := func(status int, reason string) {
+		rec.complete("rejected", reason, status)
+		localError(w, op.protocol, status, reason)
+	}
+	in, err := parseInput(w, r, op)
 	if err != nil {
-		slog.Error("gateway authorization read failed", "requestId", id, "error", err)
-		problem(w, http.StatusServiceUnavailable, "gateway state unavailable")
-		return
-	}
-	if keyState.KeyID == 0 {
-		problem(w, http.StatusUnauthorized, "invalid API key")
-		return
-	}
-	alias := req.input.Model
-	if !identifier.MatchString(alias) {
-		alias = ""
-	}
-	rec := record{RequestID: id, Started: start, UserID: keyState.UserID, KeyID: keyState.KeyID,
-		ProjectID: keyState.ProjectID, Model: alias, Attempts: []attempt{}, usage: usage{Source: "MISSING"}}
-	if err := s.db.pending(&rec); err != nil {
-		slog.Error("usage journal open failed", "requestId", id, "error", err)
-		problem(w, http.StatusServiceUnavailable, journalUnavailable)
-		return
-	}
-	reply := chatReply{writer: w, controller: http.NewResponseController(w)}
-	if req.input.Stream {
-		defer reply.controller.SetWriteDeadline(time.Time{})
-	}
-	o := s.runChat(r.Context(), &rec, keyState, modelEnabled, req, &reply)
-	if req.input.Stream {
-		// Allow the timeout or journal failure to be reported after the provider deadline.
-		_ = reply.controller.SetWriteDeadline(time.Now().Add(time.Second))
-	}
-	if err := reply.finish(&rec, o, req.input.Stream); err != nil {
-		slog.Warn("client response write failed", "requestId", id, "error", err)
-	}
-}
-
-type chatReply struct {
-	writer     http.ResponseWriter
-	controller *http.ResponseController
-	started    bool
-}
-
-func (r *chatReply) emit(frame json.RawMessage) error {
-	if !r.started {
-		h := r.writer.Header()
-		h.Set("Content-Type", "text/event-stream")
-		h.Set("Cache-Control", "no-cache")
-		h.Set("X-Accel-Buffering", "no")
-		r.started = true
-	}
-	if _, err := fmt.Fprintf(r.writer, "data: %s\n\n", frame); err != nil {
-		return err
-	}
-	return r.controller.Flush()
-}
-
-func (r *chatReply) finish(rec *record, o outcome, stream bool) error {
-	if rec.Status != "SUCCESS" {
-		if rec.Error == nil {
-			return errors.New("request failed without a reason")
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			reject(413, "payload_too_large")
+		} else {
+			reject(400, "invalid_request")
 		}
-		body := errorBody(*rec.Error)
-		if r.started {
-			frame, err := json.Marshal(body)
-			if err != nil {
-				return err
+		return
+	}
+	rec.ModelName = in.model
+	m, ok := v.models[in.model]
+	if !ok {
+		reject(404, "model_not_found")
+		return
+	}
+	rec.ModelID = m.ID
+	routes := v.routes[[2]string{in.model, op.protocol}]
+	session := r.Header.Get("X-Relay-Session-Id")
+	if len(session) > 256 {
+		reject(400, "invalid_session")
+		return
+	}
+	required := ""
+	if in.previous != "" {
+		required, err = g.coord.responseScope(r.Context(), key.MemberID, in.previous)
+		if errors.Is(err, errUnknownRef) {
+			reject(404, "unknown_response_reference")
+			return
+		}
+		if err != nil {
+			reject(503, "coordination_unavailable")
+			return
+		}
+	}
+	selected, l, count, err := g.coord.choose(r.Context(), v, routes, key.MemberID, in.model, session, required, in.capable)
+	if err != nil {
+		if errors.Is(err, errNoCapacity) {
+			reject(503, "no_available_account")
+		} else {
+			reject(503, "coordination_unavailable")
+		}
+		return
+	}
+	ctx, stop := context.WithCancelCause(r.Context())
+	holding := l.hold(ctx, stop)
+	defer func() {
+		stop(nil)
+		<-holding
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		n, err := l.release(cleanup)
+		if err != nil {
+			slog.Warn("lease release deferred to expiry", "request_id", id)
+			return
+		}
+		g.sample(cleanup, "account", selected, &n)
+	}()
+	if session != "" {
+		if err := g.coord.db.SetNX(ctx, affinityKey(key.MemberID, in.model, session), selected.account.ID, 24*time.Hour).Err(); err != nil {
+			reject(503, "coordination_unavailable")
+			return
+		}
+	}
+	rec.PoolID, rec.AccountID, rec.OwnerID = selected.pool.ID, selected.account.ID, selected.account.OwnerID
+	if err := g.journal.remember(rec); err != nil {
+		rec.PoolID, rec.AccountID, rec.OwnerID = "", "", ""
+		reject(503, "request_journal_unavailable")
+		return
+	}
+	g.sample(ctx, "account", selected, &count)
+	g.forward(ctx, w, r, op, in, selected, &rec)
+}
+
+func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *http.Request, op operation, in modelInput, selected route, rec *requestRecord) {
+	modelName, _ := json.Marshal(selected.mapping.Upstream)
+	in.body["model"] = modelName
+	body, err := json.Marshal(in.body)
+	if err != nil {
+		rec.complete("rejected", "invalid_request", 400)
+		localError(w, op.protocol, 400, rec.ErrorClass)
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(selected.pool.BaseURL, "/")+op.suffix, bytes.NewReader(body))
+	if err != nil {
+		rec.complete("rejected", "invalid_pool", 503)
+		localError(w, op.protocol, 503, rec.ErrorClass)
+		return
+	}
+	req.GetBody = nil // A generation POST is dispatched once, including when a pooled connection dies.
+	req.Header.Set("Content-Type", "application/json")
+	if in.stream {
+		req.Header.Set("Accept", "text/event-stream")
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
+	for k, v := range selected.pool.Headers {
+		req.Header.Set(k, v)
+	}
+	if op.protocol == "messages" {
+		for _, h := range []string{"Anthropic-Version", "Anthropic-Beta"} {
+			if values := incoming.Header.Values(h); len(values) > 0 {
+				req.Header.Del(h)
+				for _, v := range values {
+					req.Header.Add(h, v)
+				}
 			}
-			return r.emit(frame)
 		}
-		if o.retryAfter > 0 && rec.Code == http.StatusTooManyRequests {
-			seconds := (o.retryAfter + time.Second - 1) / time.Second
-			r.writer.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		if req.Header.Get("Anthropic-Version") == "" {
+			req.Header.Set("Anthropic-Version", "2023-06-01")
 		}
-		r.writer.Header().Set("Content-Type", "application/json")
-		r.writer.WriteHeader(rec.Code)
-		return json.NewEncoder(r.writer).Encode(body)
+		req.Header.Set("X-Api-Key", selected.secret)
+	} else {
+		if beta := incoming.Header.Get("OpenAI-Beta"); beta != "" {
+			req.Header.Set("OpenAI-Beta", beta)
+		}
+		req.Header.Set("Authorization", "Bearer "+selected.secret)
 	}
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		status, class, code := "interrupted", "upstream_transport", 502
+		if incoming.Context().Err() != nil {
+			status, class, code = "cancelled", "client_cancelled", 499
+		} else if errors.Is(context.Cause(ctx), errLeaseLost) {
+			class, code = "lease_lost", 503
+		} else {
+			g.markHealth(ctx, selected, "pool", "degraded", 15*time.Second)
+		}
+		rec.complete(status, class, code)
+		localError(w, op.protocol, code, class)
+		return
+	}
+	defer resp.Body.Close()
+	rec.Native.HTTPStatus = resp.StatusCode
+	_, bearer, _ := strings.Cut(incoming.Header.Get("Authorization"), " ")
+	o := nativeObserver{protocol: op.protocol, operation: op.name, native: &rec.Native, credentials: []string{selected.secret, bearer, incoming.Header.Get("X-Api-Key")}, bind: func(id string) {
+		if err := g.coord.bindResponse(ctx, rec.MemberID, id, selected.scope); err != nil {
+			slog.Warn("could not bind upstream response", "request_id", rec.RequestID)
+		}
+	}}
+	for _, h := range []string{"X-Request-Id", "Request-Id"} {
+		if rid := o.token(resp.Header.Get(h)); rid != "" {
+			rec.Native.RequestID = rid
+			break
+		}
+	}
+	for _, h := range []string{"Content-Type", "Cache-Control", "Retry-After", "X-Request-Id", "Request-Id"} {
+		if value := resp.Header.Get(h); value != "" {
+			w.Header().Set(h, value)
+		}
+	}
+	stream := strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if stream {
-		return r.emit([]byte("[DONE]"))
+		w.Header().Set("X-Accel-Buffering", "no")
 	}
-	r.writer.Header().Set("Content-Type", "application/json")
-	_, err := r.writer.Write(o.response)
-	return err
+	w.WriteHeader(resp.StatusCode)
+	if stream {
+		_ = http.NewResponseController(w).Flush()
+	}
+	err = copyNative(w, resp.Body, stream, &o)
+	switch {
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		rec.complete("upstream_error", "upstream_http", resp.StatusCode)
+	case o.failed:
+		rec.complete("upstream_error", "upstream_protocol_error", resp.StatusCode)
+	case incoming.Context().Err() != nil && !o.terminal:
+		rec.complete("cancelled", "client_cancelled", resp.StatusCode)
+	case errors.Is(context.Cause(ctx), errLeaseLost):
+		rec.complete("interrupted", "lease_lost", resp.StatusCode)
+	case err != nil || !o.terminal:
+		rec.complete("interrupted", "upstream_interrupted", resp.StatusCode)
+	case o.incomplete:
+		rec.complete("interrupted", "upstream_incomplete", resp.StatusCode)
+	default:
+		rec.complete("succeeded", "", resp.StatusCode)
+	}
+	if rec.Status == "upstream_error" {
+		g.upstreamHealth(ctx, selected, resp, rec.Native.Error)
+	} else if rec.Status == "succeeded" {
+		g.sample(ctx, "pool", selected, nil)
+	}
+}
+
+func (g *gateway) sample(ctx context.Context, kind string, r route, count *int64) {
+	h, err := g.coord.readHealth(ctx, kind, r)
+	if err != nil {
+		return
+	}
+	id := r.pool.ID
+	if kind == "account" {
+		id = r.account.ID
+	}
+	evt := observation{envelope: eventHeader("resource_observed", g.instance), ResourceType: kind, ResourceID: id, Status: h.Status, Health: h.Score, Until: h.Until, Current: count, Observed: time.Now().UTC()}
+	if err := g.journal.emit(eventTopic, id, evt); err != nil {
+		slog.Warn("resource observation journal unavailable", "resource", id)
+	}
+}
+
+func (g *gateway) markHealth(ctx context.Context, r route, kind, value string, ttl time.Duration) {
+	if err := g.coord.db.Set(ctx, healthKey(kind, r), value, ttl).Err(); err == nil {
+		g.sample(ctx, kind, r, nil)
+	}
+}
+func retryAfter(header string) time.Duration {
+	if n, err := strconv.ParseInt(header, 10, 32); err == nil && n >= 0 {
+		return max(time.Second, time.Duration(n)*time.Second)
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		return max(time.Second, time.Until(t))
+	}
+	return 10 * time.Second
+}
+func (g *gateway) upstreamHealth(ctx context.Context, r route, resp *http.Response, e map[string]any) {
+	typ := stringValue(e["type"])
+	switch {
+	case resp.StatusCode == 401 || typ == "authentication_error":
+		g.markHealth(ctx, r, "account", "unavailable", 0)
+	case resp.StatusCode == 429 || typ == "rate_limit_error":
+		ttl := retryAfter(resp.Header.Get("Retry-After"))
+		g.markHealth(ctx, r, "account", strconv.FormatInt(time.Now().Add(ttl).UnixMilli(), 10), ttl)
+	case resp.StatusCode >= 500 || typ == "overloaded_error" || typ == "api_error":
+		g.markHealth(ctx, r, "pool", "degraded", 15*time.Second)
+	}
 }

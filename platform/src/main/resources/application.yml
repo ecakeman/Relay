@@ -1,50 +1,37 @@
 spring:
-  application:
-    name: relay-platform
+  application.name: relay-platform
   datasource:
-    url: ${JDBC_URL:jdbc:postgresql://localhost:5432/platform}
-    username: ${DB_USER:platform}
-    password: ${DB_PASSWORD:}
-  rabbitmq:
-    publisher-confirm-type: correlated
-    publisher-returns: true
-    connection-timeout: 3s
-    requested-heartbeat: 10s
-    template:
-      mandatory: true
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/relay}
+    username: ${DB_USER:relay}
+    password: ${DB_PASSWORD}
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    consumer:
+      group-id: relay-platform-v1
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 11000
     listener:
-      simple:
-        acknowledge-mode: auto
-        default-requeue-rejected: false
-        prefetch: 8
-        retry:
-          enabled: true
-          max-attempts: 4
-          initial-interval: 500ms
-          multiplier: 2
-          max-interval: 2s
-  task:
-    scheduling:
-      pool:
-        size: 4
-mybatis-plus:
-  global-config:
-    banner: false
-management:
-  endpoint:
-    health:
-      probes:
-        enabled: true
-  endpoints:
-    web:
-      exposure:
-        include: health,info
+      ack-mode: record
+  lifecycle.timeout-per-shutdown-phase: 20s
 server:
+  shutdown: graceful
   port: 8080
+  error.include-message: never
 relay:
-  gateway-grpc-target: ${GATEWAY_GRPC_TARGET:gateway:9090}
-  gateway-grpc-tls-ca: ${GATEWAY_GRPC_TLS_CA:}
-  internal-token: ${INTERNAL_TOKEN}
-  initial-credits: ${INITIAL_CREDITS:100.000000}
-  admin-email: ${ADMIN_EMAIL:}
-  admin-password: ${ADMIN_PASSWORD:}
+  master-key: ${RELAY_MASTER_KEY}
+  bootstrap-email: ${BOOTSTRAP_EMAIL}
+  bootstrap-password: ${BOOTSTRAP_PASSWORD}
+  secure-cookie: ${RELAY_SECURE_COOKIE:false}

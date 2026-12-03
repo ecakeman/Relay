@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+envfile=${1:-.env.relay-share}
+umask 077
+# noclobber also protects an existing environment during concurrent bootstrap.
+set -C
+{
+  printf 'DB_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+  printf 'RELAY_MASTER_KEY=%s\n' "$(openssl rand -base64 32)"
+  printf 'BOOTSTRAP_EMAIL=admin@relay.local\n'
+  printf 'BOOTSTRAP_PASSWORD=%s\n' "$(openssl rand -hex 18)"
+} > "$envfile"
+printf 'Created %s (owner-only).\n' "$envfile"

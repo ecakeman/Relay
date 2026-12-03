@@ -1,0 +1,23 @@
+# Ephemeral stores for the opt-in live compatibility test. The upstream key is
+# supplied via stdin, sealed in the control plane and goes only to the named site.
+services:
+  postgres:
+    volumes: !override
+      - type: tmpfs
+        target: /var/lib/postgresql/data
+        tmpfs: {size: 268435456}
+  kafka:
+    volumes: !override
+      - type: tmpfs
+        target: /var/lib/kafka/data
+        tmpfs: {size: 201326592, mode: 0777}
+  redis:
+    volumes: !override
+      - type: tmpfs
+        target: /data
+        tmpfs: {size: 33554432}
+  gateway:
+    volumes: !override
+      - type: tmpfs
+        target: /data
+        tmpfs: {size: 67108864, mode: 0777}

@@ -1,138 +1,132 @@
-name: relay
+name: relay-share
+
+x-gateway: &gateway
+  build:
+    context: ./gateway
+    args:
+      GOPROXY: ${RELAY_GOPROXY:-https://proxy.golang.org,direct}
+  image: ${RELAY_IMAGE_PREFIX:-relay-share}-gateway:local
+  environment: &gateway-env
+    KAFKA_BROKERS: kafka:9092
+    REDIS_ADDR: redis:6379
+    RELAY_MASTER_KEY: ${RELAY_MASTER_KEY:?run scripts/init-env}
+    STATE_DIR: /data
+    LISTEN_ADDR: ':8081'
+    INSTANCE_ID: gateway-1
+    LEASE_TTL: ${LEASE_TTL:-30s}
+  depends_on:
+    redis: {condition: service_healthy}
+    topics: {condition: service_completed_successfully}
+  restart: unless-stopped
+  stop_grace_period: 20s
+
 services:
   postgres:
     image: postgres:16
-    restart: unless-stopped
     environment:
       POSTGRES_DB: relay
-      POSTGRES_USER: ${DB_USER:-relay}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?run scripts/init_env.py}
-    volumes:
-      - platform-db:/var/lib/postgresql/data
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?run scripts/init-env}
+    volumes: [postgres-data:/var/lib/postgresql/data]
     healthcheck:
-      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d relay']
-      interval: 5s
+      test: [CMD, pg_isready, -U, relay, -d, relay]
+      interval: 3s
       timeout: 3s
-      retries: 20
-  redis:
-    image: redis:8.12.0-trixie
+      retries: 30
     restart: unless-stopped
-    command: [redis-server, --appendonly, 'yes', --appendfsync, everysec]
-    networks: [limiting]
-    volumes:
-      - redis-data:/data
+
+  redis:
+    image: redis:7.4.2
+    command: [redis-server, --appendonly, 'yes']
+    volumes: [redis-data:/data]
     healthcheck:
       test: [CMD, redis-cli, ping]
       interval: 5s
-      timeout: 2s
-      retries: 15
-  rabbitmq:
-    image: rabbitmq:4.3.8-management
-    hostname: rabbitmq
-    command: [bash, /etc/rabbitmq/relay-start.sh]
-    restart: unless-stopped
-    environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-relay}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?run scripts/init_env.py}
-    volumes:
-      - rabbit-data:/var/lib/rabbitmq
-      - ./infra/rabbitmq/start.sh:/etc/rabbitmq/relay-start.sh:ro
-    healthcheck:
-      test: [CMD-SHELL, 'test -f /tmp/relay-queue-policies.ready && rabbitmq-diagnostics -q check_port_connectivity']
-      interval: 10s
-      timeout: 10s
-      retries: 15
-      start_period: 20s
-  mock:
-    image: relay-local-gateway:dev
-    pull_policy: never
-    command: [--mock]
-    restart: unless-stopped
-    environment:
-      MOCK_ADDR: ':8090'
-    healthcheck:
-      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8090/health']
-      interval: 8s
       timeout: 3s
-      retries: 15
-  gateway:
-    image: relay-local-gateway:dev
-    pull_policy: never
-    build:
-      context: ./gateway
-      args:
-        GOPROXY: ${RELAY_GO_PROXY:-https://goproxy.cn|https://proxy.golang.org}
+      retries: 20
     restart: unless-stopped
+
+  kafka:
+    image: apache/kafka:3.9.1
     environment:
-      GATEWAY_ADDR: ':8081'
-      GATEWAY_GRPC_ADDR: ':9090'
-      GATEWAY_REDIS_ADDR: redis:6379
-      GATEWAY_REDIS_TIMEOUT: ${GATEWAY_REDIS_TIMEOUT:-500ms}
-      GATEWAY_DB: /data/gateway.db
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?run scripts/init_env.py}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://mock:8090}
-      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-http://mock:8090}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
-      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-haiku-4-5}
-      GATEWAY_ROUTES: ${GATEWAY_ROUTES:-}
-      GATEWAY_ALLOW_PRIVATE_UPSTREAM: ${GATEWAY_ALLOW_PRIVATE_UPSTREAM:-true}
-      GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-30s}
-      GATEWAY_RATE_PER_MINUTE: ${GATEWAY_RATE_PER_MINUTE:-120}
-    volumes:
-      - gateway-data:/data
-    networks: [default, limiting]
+      CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms192m -Xmx384m
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: [CMD, bash, -c, 'exec 3<>/dev/tcp/127.0.0.1/9092']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  topics:
+    image: apache/kafka:3.9.1
     depends_on:
-      redis: {condition: service_healthy}
-    stop_grace_period: 20s
-    healthcheck:
-      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8081/health']
-      interval: 8s
-      timeout: 3s
-      retries: 15
+      kafka: {condition: service_healthy}
+    entrypoint: [/bin/bash, /relay/topics.sh]
+    volumes: [./scripts/topics.sh:/relay/topics.sh:ro]
+
   platform:
-    build:
-      context: .
-      dockerfile: platform/Dockerfile
-    restart: unless-stopped
+    build: ./platform
+    image: ${RELAY_IMAGE_PREFIX:-relay-share}-platform:local
     environment:
-      JDBC_URL: jdbc:postgresql://postgres:5432/relay
-      DB_USER: ${DB_USER:-relay}
-      DB_PASSWORD: ${DB_PASSWORD:?run scripts/init_env.py}
-      SPRING_RABBITMQ_HOST: rabbitmq
-      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:-relay}
-      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?run scripts/init_env.py}
-      GATEWAY_GRPC_TARGET: gateway:9090
-      MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: 'true'
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?run scripts/init_env.py}
-      ADMIN_EMAIL: ${ADMIN_EMAIL:?run scripts/init_env.py}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?run scripts/init_env.py}
-      INITIAL_CREDITS: ${INITIAL_CREDITS:-100}
+      DB_URL: jdbc:postgresql://postgres:5432/relay
+      DB_USER: relay
+      DB_PASSWORD: ${DB_PASSWORD}
+      KAFKA_BROKERS: kafka:9092
+      RELAY_MASTER_KEY: ${RELAY_MASTER_KEY}
+      BOOTSTRAP_EMAIL: ${BOOTSTRAP_EMAIL:-admin@relay.local}
+      BOOTSTRAP_PASSWORD: ${BOOTSTRAP_PASSWORD:?run scripts/init-env}
     depends_on:
       postgres: {condition: service_healthy}
-      rabbitmq: {condition: service_healthy}
-    healthcheck:
-      test: [CMD, curl, -fsS, http://127.0.0.1:8080/actuator/health/liveness]
-      interval: 8s
-      timeout: 4s
-      start_period: 25s
-      retries: 20
+      topics: {condition: service_completed_successfully}
+    restart: unless-stopped
+
+  gateway:
+    <<: *gateway
+    ports: ['127.0.0.1:${RELAY_MODEL_PORT:-18742}:8081']
+    volumes: [gateway-data:/data]
+
   frontend:
     build: ./frontend
+    image: ${RELAY_IMAGE_PREFIX:-relay-share}-frontend:local
+    ports: ['127.0.0.1:${RELAY_HTTP_PORT:-18741}:80']
+    depends_on: [platform, gateway]
     restart: unless-stopped
-    ports:
-      - '127.0.0.1:${RELAY_PORT:-18740}:80'
-    healthcheck:
-      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1/health']
-      interval: 8s
-      timeout: 3s
-      retries: 15
+
+  gateway2:
+    <<: *gateway
+    profiles: [test]
+    environment:
+      <<: *gateway-env
+      INSTANCE_ID: gateway-2
+    ports: ['127.0.0.1:${RELAY_SECOND_PORT:-0}:8081']
+    volumes: [gateway2-data:/data]
+
+  mock:
+    image: python:3.12-slim-bookworm
+    profiles: [test]
+    entrypoint: [python, -B, -u, /app/upstream.py]
+    volumes: [./testing/upstream.py:/app/upstream.py:ro]
+    ports: ['127.0.0.1:${RELAY_MOCK_PORT:-0}:8000']
+
 volumes:
-  platform-db:
-  rabbit-data:
+  postgres-data:
   redis-data:
+  kafka-data:
   gateway-data:
-networks:
-  limiting:
-    internal: true
+  gateway2-data:

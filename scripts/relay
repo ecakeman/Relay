@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+test -f .env.relay-share || ./scripts/init-env
+exec docker compose --env-file .env.relay-share "$@"

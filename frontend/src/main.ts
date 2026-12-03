@@ -1,8 +1,13 @@
 import { createApp } from 'vue'
-import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import 'element-plus/dist/index.css'
-import App from './App.vue'
+import { createPinia } from 'pinia'
+import '@fontsource-variable/noto-sans-sc'
+import 'element-plus/theme-chalk/el-dialog.css'
+import 'element-plus/theme-chalk/el-overlay.css'
+import 'element-plus/theme-chalk/el-message-box.css'
+import 'element-plus/theme-chalk/el-button.css'
+import 'element-plus/theme-chalk/el-message.css'
 import './style.css'
+import App from './App.vue'
+import { router } from './router'
 
-createApp(App).use(ElementPlus, {locale: zhCn}).mount('#app')
+createApp(App).use(createPinia()).use(router).mount('#app')

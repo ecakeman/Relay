@@ -54,7 +54,7 @@ func testGateway(t *testing.T, upstream string, count int) (*gateway, snapshot) 
 	t.Cleanup(func() { j.db.Close() })
 	c := testCoord(t)
 	g := &gateway{instance: "g", aead: aead, coord: c, journal: j, httpClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	s := snapshot{Schema: 1, Version: 1, Kind: "snapshot", EventID: uuid.NewString(), CreatedAt: time.Now(), Members: []member{{"member", true}}, Keys: []apiKey{{"key", "member", digest("relay-test-key"), true}}, Pools: []pool{{"pool", "source", upstream, map[string]string{"X-Site-Setting": "fixed"}, true}}, Models: []model{{"model-id", "model", true}}}
+	s := snapshot{Schema: 1, Version: 1, Kind: "snapshot", EventID: uuid.NewString(), CreatedAt: time.Now(), Members: []member{{"member", true}}, Keys: []apiKey{{"key", "member", digest("relay-test-key"), true}}, Pools: []pool{{ID: "pool", Name: "source", BaseURL: upstream, Headers: map[string]string{"X-Site-Setting": "fixed"}, Enabled: true}}, Models: []model{{"model-id", "model", true}}}
 	for i := range count {
 		s.Accounts = append(s.Accounts, account{ID: fmt.Sprint(i), PoolID: "pool", OwnerID: "member", SecretEnc: encryptFixture(t, aead, fmt.Sprintf("fixture-%d", i)), Limit: 1, Enabled: true})
 	}

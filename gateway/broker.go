@@ -34,7 +34,7 @@ func (g *gateway) apply(ctx context.Context, data []byte, offset int64) error {
 	} else if json.Unmarshal(data, &s) != nil {
 		decodeErr = errors.New("invalid snapshot JSON")
 	}
-	ack := configAck{envelope: eventHeader("config_ack", g.instance), Version: s.Version, Status: "applied", Observed: time.Now().UTC()}
+	ack := g.ack(s.Version)
 	if decodeErr == nil && s.Schema == 1 && s.Kind == "snapshot" && s.Version > 0 {
 		if old := g.view.Load(); old != nil {
 			if s.Version < old.version {
@@ -75,6 +75,9 @@ func (g *gateway) restore() error {
 	}
 	var s snapshot
 	if err = json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	if err = g.upgradeCachedHeaders(&s); err != nil {
 		return err
 	}
 	c, err := s.compile(g.aead)
@@ -158,6 +161,29 @@ func latestConfigOffset(ctx context.Context, brokers []string) (int64, error) {
 
 type messageProducer interface {
 	WriteMessages(context.Context, ...kafka.Message) error
+}
+
+func (g *gateway) ack(version int64) configAck {
+	return configAck{envelope: eventHeader("config_ack", g.instance), bootIdentity: g.journal.boot, Version: version, Status: "applied", Observed: time.Now().UTC()}
+}
+func (g *gateway) heartbeats(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for ctx.Err() == nil {
+		var version int64
+		if v := g.view.Load(); v != nil {
+			version = v.version
+		}
+		evt := heartbeat{envelope: eventHeader("gateway_heartbeat", g.instance), bootIdentity: g.journal.boot, Version: version, Observed: time.Now().UTC()}
+		if err := g.journal.emit(eventTopic, g.instance, evt); err != nil {
+			slog.Error("heartbeat unavailable", "instance_id", g.instance)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 func (j *journal) publish(ctx context.Context, writer messageProducer) {

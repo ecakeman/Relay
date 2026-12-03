@@ -5,7 +5,7 @@ import { ArrowLeft, LogIn, UserPlus } from 'lucide-vue-next'
 import { api } from '../api'
 import { useFormAction } from '../data'
 import { useSession } from '../stores'
-import type { LoginInput, Member, RegistrationInput } from '../types'
+import type { LoginInput, RegistrationInput, SessionMember } from '../types'
 
 const route = useRoute()
 const router = useRouter()
@@ -14,12 +14,14 @@ const mode = computed(() => route.name === 'login' || route.name === 'register' 
 const email = ref('')
 const password = ref('')
 const invitation = ref('')
+const name = ref('')
 const { saving, error, run } = useFormAction()
 
 watch(mode, () => {
   error.value = ''
   password.value = ''
   invitation.value = ''
+  name.value = ''
 })
 
 function enter(name: 'login' | 'register') {
@@ -37,9 +39,9 @@ function submit() {
   void run(async () => {
     const login: LoginInput = { email: email.value, password: password.value }
     const body: LoginInput | RegistrationInput = mode.value === 'register'
-      ? { ...login, invite_code: invitation.value }
+      ? { ...login, invite_code: invitation.value, ...(name.value ? { name: name.value } : {}) }
       : login
-    const result = await api.post<Member>(`/auth/${mode.value}`, body)
+    const result = await api.post<SessionMember>(`/auth/${mode.value}`, body)
     password.value = ''
     invitation.value = ''
     await router.replace(destination())
@@ -68,6 +70,7 @@ function submit() {
           :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
         /></label>
         <label v-if="mode === 'register'">邀请码<input v-model.trim="invitation" required autocomplete="off" autocapitalize="none" spellcheck="false"/></label>
+        <label v-if="mode === 'register'">显示名称（选填）<input v-model.trim="name" maxlength="120" autocomplete="nickname" placeholder="默认使用邮箱 @ 前的部分"/></label>
         <div v-if="error" class="field-error" role="alert">{{ error }}</div>
         <button class="primary" :disabled="saving">{{ saving ? '正在提交…' : mode === 'login' ? '登录' : '注册' }}</button>
       </form>

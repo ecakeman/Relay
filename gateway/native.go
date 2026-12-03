@@ -36,10 +36,8 @@ func (o *nativeObserver) token(v any) string {
 	if !diagnosticToken.MatchString(s) {
 		return ""
 	}
-	for _, credential := range o.credentials {
-		if credential != "" && strings.Contains(s, credential) {
-			return ""
-		}
+	if o.containsCredential(s) {
+		return ""
 	}
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{"bearer", "sk-", "sk_", "rk-", "rk_", "relay-", "relay_", "ghp_", "github_pat_", "eyj", "akia", "xoxb-", "xoxp-", "aiza"} {
@@ -48,6 +46,15 @@ func (o *nativeObserver) token(v any) string {
 		}
 	}
 	return s
+}
+
+func (o *nativeObserver) containsCredential(value string) bool {
+	for _, credential := range o.credentials {
+		if credential != "" && strings.Contains(value, credential) {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *nativeObserver) diagnosticParam(value any) string {
@@ -217,7 +224,7 @@ func (o *nativeObserver) protocolError(raw map[string]any, event string) {
 	if event == "error" || event == "response.failed" {
 		o.native.Error["event_type"] = event
 	}
-	if message := stringValue(raw["message"]); slices.Contains([]string{"Internal server error", "Rate limit exceeded", "Service unavailable", "Overloaded", "Invalid API key", "Bad request"}, message) {
+	if message := stringValue(raw["message"]); !o.containsCredential(message) && slices.Contains([]string{"Internal server error", "Rate limit exceeded", "Service unavailable", "Overloaded", "Invalid API key", "Bad request"}, message) {
 		o.native.Error["message"] = message
 	}
 	if len(o.native.Error) == 0 {

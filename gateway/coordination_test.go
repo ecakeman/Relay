@@ -28,7 +28,9 @@ func TestMain(m *testing.M) {
 	container := ""
 	if testRedisAddr == "" {
 		cmd := exec.Command("docker", "run", "-d", "--rm", "-p", "127.0.0.1::6379", env("RELAY_TEST_REDIS_IMAGE", "redis:7.4.2"))
-		out, err := cmd.CombinedOutput()
+		// A first-time pull reports progress on stderr; stdout contains the ID.
+		cmd.Stderr = os.Stderr
+		out, err := cmd.Output()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "start test Redis:", string(out), err)
 			os.Exit(1)

@@ -545,6 +545,9 @@ td.mono,
   display: grid;
   gap: 14px;
 }
+.profile-form {
+  max-width: 400px;
+}
 .form-grid label,
 .filter-grid label {
   display: grid;
@@ -558,6 +561,15 @@ td.mono,
   display: grid;
   gap: 9px;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.header-editor {
+  min-width: 0;
+}
+.configured-header {
+  display: grid;
+  overflow-wrap: anywhere;
 }
 .form-actions {
   justify-content: flex-end;

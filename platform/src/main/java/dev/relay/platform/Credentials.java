@@ -1,5 +1,8 @@
 package dev.relay.platform;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.Pbkdf2PasswordEncoder;
 import org.springframework.stereotype.Component;
@@ -11,6 +14,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.UUID;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -74,21 +78,49 @@ class Credentials {
                 || credential.chars().anyMatch(c -> c < 32 || c == 127))
             throw ApiFault.invalid("Invalid upstream credential");
         try {
+            Mac mac=Mac.getInstance("HmacSHA256");
+            mac.init(fingerprintKey);
+            String fingerprint=HexFormat.of().formatHex(mac.doFinal(credential.getBytes(StandardCharsets.UTF_8)));
+            return new Sealed(encrypt(credential.getBytes(StandardCharsets.UTF_8), null), fingerprint);
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("Cannot encrypt credential", ex);
+        }
+    }
+
+    String sealPoolHeaders(UUID pool, ObjectNode headers) {
+        if (headers.isEmpty()) return null;
+        return encrypt(headers.toString().getBytes(StandardCharsets.UTF_8), headerAad(pool));
+    }
+
+    ObjectNode openPoolHeaders(UUID pool, String ciphertext, ObjectMapper json) {
+        if (ciphertext == null) return json.createObjectNode();
+        try {
+            byte[] bytes = Base64.getDecoder().decode(ciphertext);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, master, new GCMParameterSpec(128, bytes, 0, 12));
+            cipher.updateAAD(headerAad(pool));
+            byte[] plain = cipher.doFinal(bytes, 12, bytes.length - 12);
+            if (json.readTree(plain) instanceof ObjectNode headers) return headers;
+        } catch (GeneralSecurityException | java.io.IOException | IllegalArgumentException ignored) {
+            // Parser diagnostics can include plaintext. Only expose the failure classification.
+        }
+        throw new IllegalStateException("Cannot open protected pool headers");
+    }
+
+    private static byte[] headerAad(UUID pool) {
+        return ("relay/pool-headers/v1:" + pool).getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private String encrypt(byte[] plain, byte[] aad) {
+        try {
             byte[] nonce = new byte[12];
             random.nextBytes(nonce);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, master, new GCMParameterSpec(128, nonce));
-            byte[] sealed = cipher.doFinal(credential.getBytes(StandardCharsets.UTF_8));
-            Mac mac=Mac.getInstance("HmacSHA256");
-            mac.init(fingerprintKey);
-            String fingerprint=HexFormat.of().formatHex(mac.doFinal(credential.getBytes(StandardCharsets.UTF_8)));
-            String ciphertext=Base64.getEncoder()
-                    .encodeToString(
-                            ByteBuffer.allocate(nonce.length + sealed.length)
-                                    .put(nonce)
-                                    .put(sealed)
-                                    .array());
-            return new Sealed(ciphertext,fingerprint);
+            if (aad != null) cipher.updateAAD(aad);
+            byte[] sealed = cipher.doFinal(plain);
+            return Base64.getEncoder().encodeToString(
+                    ByteBuffer.allocate(nonce.length + sealed.length).put(nonce).put(sealed).array());
         } catch (GeneralSecurityException ex) {
             throw new IllegalStateException("Cannot encrypt credential", ex);
         }

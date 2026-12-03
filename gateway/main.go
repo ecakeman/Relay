@@ -34,6 +34,10 @@ func run() error {
 	if err != nil || ttl < time.Second {
 		return errors.New("LEASE_TTL must be at least 1s")
 	}
+	heartbeatInterval, err := time.ParseDuration(env("HEARTBEAT_INTERVAL", "15s"))
+	if err != nil || heartbeatInterval < 100*time.Millisecond {
+		return errors.New("HEARTBEAT_INTERVAL must be at least 100ms")
+	}
 	brokers := strings.Split(env("KAFKA_BROKERS", "kafka:9092"), ",")
 	for i := range brokers {
 		brokers[i] = strings.TrimSpace(brokers[i])
@@ -45,7 +49,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open gateway journal: %w", err)
 	}
-	defer j.db.Close()
+	defer func() {
+		if j.db != nil {
+			_ = j.db.Close()
+		}
+	}()
 	db := redis.NewClient(&redis.Options{Addr: env("REDIS_ADDR", "redis:6379"), MaxRetries: -1, DialTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, ContextTimeoutEnabled: true})
 	defer db.Close()
 	transport := &http.Transport{DialContext: (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext, ForceAttemptHTTP2: true, MaxIdleConns: 100, MaxIdleConnsPerHost: 20, IdleConnTimeout: 90 * time.Second}
@@ -54,6 +62,11 @@ func run() error {
 	if err = g.restore(); err != nil {
 		return fmt.Errorf("recover gateway snapshot: %w", err)
 	}
+	if v := g.view.Load(); v != nil {
+		if err = j.emit(ackTopic, g.instance, g.ack(v.version)); err != nil {
+			return fmt.Errorf("acknowledge restored configuration: %w", err)
+		}
+	}
 	writer := &kafka.Writer{Addr: kafka.TCP(brokers...), Balancer: &kafka.Hash{}, RequiredAcks: kafka.RequireAll, MaxAttempts: 3, BatchSize: 1, WriteTimeout: 4 * time.Second, ReadTimeout: 4 * time.Second}
 	defer writer.Close()
 	signals, unsignal := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -61,9 +74,11 @@ func run() error {
 	bg, stopBG := context.WithCancel(context.Background())
 	defer stopBG()
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(4)
 	go func() { defer wg.Done(); g.consume(bg, brokers) }()
 	go func() { defer wg.Done(); j.publish(bg, writer) }()
+	go func() { defer wg.Done(); g.heartbeats(bg, heartbeatInterval) }()
+	go func() { defer wg.Done(); j.retryTerminals(bg) }()
 	requests, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	server := &http.Server{Addr: env("LISTEN_ADDR", ":8081"), Handler: g.handler(), ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return requests }}

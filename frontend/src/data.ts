@@ -1,7 +1,7 @@
 import { onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, errorText } from './api'
-import type { Capability, Filters, Page, Protocol, RequestStatus, RuntimeStatus, Source } from './types'
+import type { Capability, Filters, InstanceAck, Page, Protocol, RequestStatus, RuntimeStatus, Source } from './types'
 
 export const protocols: Record<Protocol, string> = {
   chat: 'Chat Completions',
@@ -38,6 +38,15 @@ export const dateTime = (value?: string | null) =>
   value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
 // The platform groups samples older than five minutes under unknown in its summary.
 export const stale = (value: string) => Date.now() - Date.parse(value) > 5 * 60 * 1000
+
+export function gatewaySync(instance: InstanceAck, resourceVersion: number, desiredVersion: number):
+  'applied' | 'pending' | 'failed' | 'offline' {
+  if (!instance.online) return 'offline'
+  if (instance.status === 'applied' && instance.version != null && instance.version >= resourceVersion)
+    return 'applied'
+  if (instance.status === 'rejected' && instance.version === desiredVersion) return 'failed'
+  return 'pending'
+}
 
 export function useRemote<T>(load: () => Promise<T>, dependencies: () => unknown[] = () => []) {
   const data = shallowRef<T | null>(null)

@@ -1,62 +1,74 @@
-# Relay 1.0 实施与验收报告
+# Relay 定点修复验收报告
 
-验收日期为 2026-12-03。代码按本轮架构和实施指导重写。默认 Compose 为单 Go、单 Java、单 broker。双网关、测试成员和可控上游在独立项目中创建，测试结束时销毁该项目的容器与卷。
+本轮以 2026-12-03 的本地单机环境验证 Go、Java、Vue 和 Kafka 三条业务 topic。整栈使用两个独立网关、PostgreSQL 16、Kafka 3.9.1、Redis 7.4.2、Nginx 和可控上游。测试管理员、邀请码、Relay Key、Pool Header 和上游凭证均为测试数据。
 
-## 实际交付
+## 实际结果
 
-| 模块 | 在运行系统中可执行的业务 |
+| 范围 | 执行及观测 |
 | --- | --- |
-| Java 与 PostgreSQL | 管理员签发邀请码，访客凭邮箱、密码和邀请码注册。成员可管理自己的 Relay Key，按需贡献账号。管理员维护站点和模型映射，成员可查全局请求、用量和资源状态。Flyway 初始化并升级数据库，事务 Outbox 发布版本化配置。 |
-| Go 与 Redis | 本地鉴权和加权选路，原子申请、续租和释放账号并发，转发五个模型端点，处理流式工具调用、取消与上游原生结果。配置、进行中记录与待发事件写入实例本地 bbolt。 |
-| Kafka | 单分区完整配置广播给各个 Go 实例，各实例返回版本 ACK。运行事件入库时按事件和请求双重去重。非法运行消息进入只含定位信息的死信。 |
-| 浏览器控制台 | 团体总览、成员与 Key、资源池及子账号、模型及映射、请求与用量、客户端接入说明。页面展示管理启停、运行样本时间和配置 ACK。桌面与手机均可操作。 |
+| Go | 使用 `go.mod` 指定的 Go 1.25.0 执行 `go test -race -count=1 ./...`，28 个顶层用例、12 个子用例全部通过，耗时 23.113 秒。`go vet ./...` 通过，零诊断。独立 Redis 参与租约、权重、会话绑定和并发测试。HTTP 测试覆盖 User-Agent、受保护头、缓存升级和模型目录。SSE 测试逐字节分片，覆盖纯文本、JSON 数值、多行 `data`、`event` 晚于 `data` 的错误回显，以及超过 16 MiB 的正常工具帧逐字节透传。bbolt 测试覆盖磁盘底线、事务回滚、旧队列顺序和 ACK 发送。默认容量下，513 个同时在途的请求全部获得预留并写入终态，结束后在途数和预留字节均归零。 |
+| Java | 32 项通过，零失败、零跳过。其中 8 项为单元测试，24 项使用独立 PostgreSQL 或 Kafka。覆盖 V1/V2 升级、超限回滚与重试、真实 Kafka 消息、配置版本并发、两层幂等、心跳跨周期及乱序、成员目录白名单和模型可用性五种状态。 |
+| 前端 | `npm ci`、`vue-tsc --noEmit` 和 Vite 生产构建通过。12 项 Playwright 用例全部通过，覆盖邀请注册、可选名称、本人资料、接口错误、敏感头编辑、网关四种状态和目录资源状态。 |
+| 整栈 | 9 组业务与故障场景通过，随后 Chromium 通过真实管理 API 完成登录、发码、具名注册、修改本人资料、敏感头新增/留空/替换/删除、模型增改删及六页导航。390px 宽度下检查移动页面溢出，用请求 ID 从页面查到真实调用及上游 ID `up-test`。 |
 
-## 自动化结果
+### 双网关与故障场景
 
-| 层次 | 实际执行及结果 |
+1. 两个访客同时兑换同一码，只有一人成功。缺码、无效码和已消费的码均被拒绝。重复邮箱回滚后邀请码仍可使用。成员可用原邮箱再次登录，只能在本人资料读到登录邮箱。
+2. 新成员贡献账号，重复凭证被拒。管理员发布模型的三种协议映射，两个 Gateway 都有心跳并确认同一版本。普通成员可以查看资源和用量，只有管理员可以改团队模型或发邀请码。
+3. 在 Chat、Responses、Messages、Token Count 和目录走真实 HTTP。分片的工具参数可重新拼成 JSON，跨网关续调成功，跨成员续调在派发前拒绝。控制面记录了 4 次调用、32,780 个生成输入 Token 和 16,384 个缓存读取 Token，Token Count 的估算单列。
+4. Mock Upstream 收到的敏感 Header 摘要和客户端 User-Agent 与输入匹配。两个网关应用替换和删除版本。上游在 HTTP 400 JSON 和 HTTP 200 的 SSE `error` 终态中回显合成凭证，分别按请求 ID 检查客户端响应、Kafka 事件与 Java 详情。三处均无标记且保留错误分类。Pool 查询和写响应、PostgreSQL 的 Pool/Outbox 及 Kafka 配置快照也通过明文检查。成员改名后，原请求的调用者和贡献者均显示新名，原 Relay Key 继续有效。
+5. 持有 SSE 并静默超过测试租约 TTL，第二个网关无法超额派发。动态扩容、收缩、取消和轮换凭证依次生效。账号满载时后台显示 `at_capacity`，所有账号停用时为 `no_accounts`，在两种状态下 `/v1/models` 都仍列出模型，实际无容量请求返回 503。
+6. 暂停 Kafka 后，对持有 SSE 的网关发送 `SIGKILL`。另一个网关在 Redis 租约到期后取得名额，控制面按最后心跳判离线。恢复 Kafka，先重放过期心跳，再重放时间更早的心跳，等候同分区后续事件入库，确认实例仍离线、实际版本没有倒退。重启产生不同 `boot_id`；旧周期的高版本失败 ACK 和当前周期的低版本失败 ACK 均经过 Java 消费，当前 ACK 保持正常。原请求以 `interrupted/gateway_restarted` 恢复。
+7. 原生 HTTP 400 只派发一次，HTTP 200 中的 SSE 错误计为 `upstream_error`，没有终止标记的断流计为 `interrupted`。请求记录能查到上游状态和分类，资源历史保留状态变化。
+8. 同一 `event_id` 重放，以及换事件 ID 重放同一 `request_id`，均不增加请求总数。停 Kafka 后平台仍可保存配置，Go 重启能恢复缓存。另一个网关保留在途 SSE，持续接入调用直至首次 `503 journal_full`；该尝试未增加上游调用计数。此时 `/readyz` 报 `throttled` 并显示在途预留和最早待发时间。释放 SSE 后得到 `[DONE]`，恢复 Kafka 后逐笔查到已接收请求，两个网关追上新版本且重新就绪。
+9. 成员撤回最后一个贡献后仍能用另一成员的账号，旧请求归属仍可追溯。撤销 Relay Key 并等待两个实例确认后，以该 Key 调另一个网关得到 401。
+
+### 旧数据升级
+
+| Flyway 版本 | 迁移内容与验证 |
 | --- | --- |
-| Go | 13 项 `go test -race -count=1 ./...` 测试和 `go vet ./...` 通过。测试使用真实 Redis 和模拟 HTTP 上游，覆盖账号权重、鉴权与能力筛选、租约并发/续租、单次派发、取消、SSE、响应引用隔离、诊断脱敏以及配置和事件恢复。 |
-| Java | 20 项通过，0 失败、0 跳过。6 项单元测试和 14 项使用真实组件的测试，覆盖邀请码权限、并发兑换、注册失败回滚、V1 升级、空库首启、两层幂等、并发配置版本、快照大小限制、双实例 ACK、状态时效与死信。 |
-| Vue | TypeScript 与 Vite 生产构建通过。7 项 Playwright 用例通过，覆盖公开首页、登录后返回原页面、管理员生成和复制邀请码、三字段注册、普通成员权限，以及 Key、资源、用量和失败重试。另用浏览器在真实 Compose 验证输错码后显示中文提示并保留邮箱，更换有效码后成功注册，以及六个页面导航、模型增改删、390px 手机布局和按请求 ID 查账。 |
-| 整栈 | 从空库启动两个 Go 进程、Java、PostgreSQL、Redis、Kafka、Nginx 和可控测试上游。8 组业务与故障用例通过，浏览器从 Java 读回实际模型调用。 |
+| V3 | 使用现有主密钥和 Pool 专属 AAD 加密旧 Pool 全部自定义头，包含删除的站点、没有认证字样的名称、已发布和待发布的历史快照。升级给活动配置增加一个完整版本。旧待发快照因密文膨胀超过 900 KiB 时记为 `superseded_at`，保留加密历史；发布器跳过它。若当前完整配置也超限，整次 V3 包括 DDL 和版本回滚。用同一数据库缩减活动配置后复跑成功。 |
+| V4 | 新建 `gateway_instances`，按实例和启动周期保存 ACK。旧 ACK 缺少启动标识，保留实例名单并显示离线，直到收到新心跳。测试覆盖先 ACK 后心跳、倒序心跳和同周期版本回退。 |
+| V5 | 将旧邮箱派生名及空名改成邮箱本地部分，保留现有自定义名称、成员 ID、邮箱、密码摘要及历史外键。初始管理员保持 `Administrator`。 |
+| V6 | 创建 `model_catalog` 视图。一个 Pool 同时映射三个协议仍只计一次账号。真实 API 验证了无账号、可用、满载、异常，以及因缺少或过期样本而未知。 |
+| V7 | 为 V3 的升级版本建立 Kafka 清理标记。真实 broker 上验证发布确认前不裁剪，确认后推进可读起点，保留可读取的最新安全快照，成功后清标记。再次执行不会再追加或裁剪消息。 |
 
-### 整栈验收场景
+Go 启动时还会把旧 bbolt 缓存中的未分类头转成密文，向同目录私有临时文件紧凑复制有效页，再原子替换。测试直接读取替换后的文件检查合成标记，核对路由仍持有预期的 Header。该步骤需要卷上容得下一个紧凑副本。完整协议与容量计算见[接口契约](../contracts/relay.md)和[架构说明](architecture.md)。
 
-1. 空库中管理员可发码，访客与普通成员调用发码接口分别得到 401 与 403。缺码、无效码和已用码均无法注册。用有效码提交重复邮箱会返回 409，随后两个邮箱并发使用该码时只有一个成功。成功者在团队尚无资源池或账号时即可退出并重新登录。
-2. 管理员创建资源池后，新成员可单独贡献账号。重复凭证返回冲突，成员无权增改团队模型，Relay Key 的完整值只在创建时返回。两个 Go 实例确认同一配置版本。
-3. 调用目录、Chat、Responses、Messages、Token Count。分片工具参数可拼回合法 JSON，并以工具结果发起下一轮。跨成员引用在派发前被拒，同成员可经另一网关续调。两笔各含 16,384 输入 Token 的生成请求合计输入 32,768、缓存读取 16,384。另加一笔 12 输入 Token 的 Chat，四次请求中生成输入合计 32,780，计数请求返回的 42 个估算 Token 单列。
-4. 模拟上游先发 SSE 注释后静默超过租约期限，另一网关得到本地 503。并发上限从 1 调成 2 后，第二笔可进入，第三笔仍被拒。客户端断开会取消上游，替换凭证和禁用账号在 ACK 后实际生效。
-5. 向持有租约的 Go 进程发送 `SIGKILL`。剩余网关在租约到期后重新取得名额，重启实例把未结束的请求恢复为 `interrupted`，错误分类为 `gateway_restarted`。
-6. 上游 HTTP 400 仅派发一次。HTTP 200 后的 SSE 原生错误计为 `upstream_error`，缺少终止信号的断流计为 `interrupted`。原生错误码、上游请求 ID、资源状态历史可从控制面读取。
-7. 重发相同事件，以及用新事件 ID 重发同一请求，两种情况均不增加请求和 Token 总量。旧配置无法覆盖新版本。非法事件可在死信查到。停 Kafka 后保存新配置，网关仍服务，期间重启网关仍可用缓存。Kafka 恢复后，配置和停机期间的请求全部到达 Java。测试同时检查了 Kafka 中没有对话样本和凭证明文。
-8. 成员撤回自己的最后一个贡献账号后，仍可以使用另一成员新贡献的账号。历史请求保留原贡献归属。撤销个人 Relay Key 后两个网关均返回新版 ACK，使用已撤销 Key 调用第二个网关得到 401。浏览器最终用响应头的完整 Relay 请求 ID 查到同笔调用、上游 ID `up-test` 和用量来源“上游实报”。
+## 复跑与持续集成
 
-账号权重专项使用真实 Redis。等健康、等空位的两账号在一个样本中，4 倍会话首选被选中 849/1,024 次（82.9%）。无会话时，剩余名额比为 4∶1，空位多的账号被选中 832/1,024 次（81.3%）。首选满载时可回退，首轮账号仍保留为该会话的首选。抽样比例会随运行变化。
-
-## 复跑
-
-在仓库根目录运行。浏览器测试需要 Node.js 22、npm 和 Playwright 对应版本的 Chromium，Python 端到端驱动只用标准库。
-
-```sh
-(cd frontend && npm ci && npx playwright install chromium)
-python3 testing/e2e.py --browser
-```
-
-只跑后端联测可省略 `--browser`。`--no-build` 会复用已构建的本地镜像。驱动选择独立的随机 Compose 项目、端口及卷，自动生成测试管理员与密钥。故障注入针对该测试项目。完整编排和断言见 [端到端用例](../testing/e2e.py)。
+在 Linux 或 WSL 的仓库根目录运行。需要 Docker Compose、OpenSSL、Python 3、Go 对应工具链及 Node.js 22。Java 组件驱动使用 Maven 3.9/JDK 21 容器，自动创建一次性数据库、Kafka、topic 和凭证。Maven 依赖缓存默认取 `~/.m2/repository`，可用 `RELAY_TEST_M2` 指向其他缓存目录。
 
 ```sh
 (cd gateway && go test -race -count=1 ./... && go vet ./...)
-(cd frontend && npm run build && npm test)
+python3 -u testing/platform_tests.py
+(cd frontend && npm ci && npm run build && npx playwright install --with-deps chromium && npm test)
+python3 -u testing/e2e.py --browser
 ```
 
-Go 模块测试默认启动测试专用的 Redis 容器。Java 组件测试必须使用独立 PostgreSQL 和 Kafka，启动参数及命令见 [控制面复测说明](../platform/README.md)。
+GitHub Actions 对 `push`、`pull_request` 和手动触发运行四个独立 Ubuntu job。Go 按 `go.mod` 安装工具链，自动启动临时 Redis。Java 先在 JDK 21 运行单测，再运行真实组件驱动。前端安装依赖及 Chromium，执行类型检查、构建和浏览器测试。整栈 job 启动双网关并从浏览器复核。Compose 名称、端口、数据卷和凭证独立，默认整栈构建使用本次测试专属应用镜像。所有驱动结束时清理测试资源。`--no-build` 可显式使用本地已有镜像。`actionlint` 1.7.7 检查通过，零诊断。Java 的纯单测入口另在无网络的 JDK 21 容器验证，8 项通过、24 项真实组件用例按开关跳过。本报告记录本地执行结果，GitHub 托管运行尚无记录。[CI 工作流](../.github/workflows/ci.yml)
 
-## 真实站点
+另用本机没有缓存的 `redis:7.4.2-bookworm` 镜像执行了 Go 租约测试。Docker 首次拉取并启动实例，测试取得容器 ID、连接随机端口并通过了续租与释放检查。结束时临时容器和本次下载的镜像标签均已清理。
 
-对授权站点 `https://sub.omniai.cc/v1` 的目录请求返回 HTTP 200，共 4 个模型。`gpt-6.1-sol` 的最小 Responses 生成请求在直连和经 Relay 两次都返回上游 HTTP 429。经 Relay 时，客户端收到 429，Java 经 Kafka 记录 `upstream_error` 和 `usage_source=missing`，输入和输出 Token 均为 null。此次未从该站点取得成功生成样本。其他原生协议的成功证据来自可控测试上游。
+## 修改文件清单
 
-可用 `python3 testing/live_smoke.py --via-relay` 复跑。它提示无回显输入测试凭证，并启动使用内存文件系统的临时业务存储。只向指定站点发起外部请求，退出后移除测试环境。默认本地部署没有导入这把测试凭证。
+下表文件名相对于左栏目录。
 
-## 验证边界
+| 目录 | 文件 |
+| --- | --- |
+| 仓库根、契约、文档 | `.env.example`、`compose.yaml`、`README.md`、`contracts/relay.md`、`docs/architecture.md`、`docs/verification.md`、`platform/README.md` |
+| `.github/workflows` | `ci.yml` |
+| `gateway` | `broker.go`、`cache_upgrade.go`、`config.go`、`journal.go`、`main.go`、`native.go`、`pool_headers.go`、`response_privacy.go`、`server.go`、`coordination_test.go`、`journal_test.go`、`pool_headers_test.go`、`server_test.go` |
+| `platform/src/main/java/dev/relay/platform` | `Catalog.java`、`ConfigPublisher.java`、`ConfigStore.java`、`Credentials.java`、`EventStore.java`、`Fields.java`、`Identity.java`、`MemberApi.java`、`V3__protect_pool_headers.java` |
+| `platform/src/main/resources` | `application.yml`、`db/migration/V4__gateway_heartbeat.sql`、`db/migration/V5__member_display_names.sql`、`db/migration/V6__model_availability.sql`、`db/migration/V7__legacy_kafka_prefix.sql` |
+| `platform/src/test/java/dev/relay/platform` | `GatewayHeartbeatIntegrationTest.java`、`InvitationIntegrationTest.java`、`InvitationMigrationTest.java`、`MemberCatalogIntegrationTest.java`、`PlatformIntegrationTest.java`、`PoolHeaderIntegrationTest.java`、`PoolHeaderMigrationTest.java`、`PoolHeadersTest.java`、`PrivacyUpgradeTest.java` |
+| `frontend/src/components` | `Auth.vue`、`ConfigPanel.vue`、`ModelMappings.vue`、`PoolForm.vue`、`ResourceState.vue` |
+| `frontend/src` | `data.ts`、`stores.ts`、`style.css`、`types.ts`、`views/Guide.vue`、`views/Members.vue`、`views/Models.vue`、`views/Pools.vue` |
+| `frontend/tests` | `compose.mjs`、`console.spec.ts`、`fixture.ts` |
+| `testing` | `e2e.py`、`harness.py`、`platform_tests.py`、`upstream.py` |
 
-此次验证针对本地单机 HTTP/SSE。未在真实 Codex、Claude Code 或 Magpie 桌面客户端中执行工具，测试驱动按对应 HTTP 协议完成转发和续调。未进行公网 TLS 部署、长期压测或跨主机容灾演练。站点能否承接某个模型及其工具能力，仍以该站点的实际响应为准。容量、会话绑定、异步记账和凭证管理的运行限制见 [架构决策](architecture.md)。
+## 运行边界
+
+默认仍为单机部署。网关与数据库依赖协调的系统时钟，Kafka 中断超过在线窗口时控制台会把仍在服务但无法送达心跳的网关列为离线。bbolt 队列上限计算逻辑记录和预留，物理文件可保留空闲页。磁盘损坏、卷丢失或其他进程抢占磁盘仍可能影响落盘。升级覆盖现行查询、Kafka 可读记录和正在使用的网关缓存。已经导出的备份、数据库 WAL、归档和离线副本须按各自保存策略处理。上游连接、TLS 握手、HTTP 客户端、首 Token、生成总时长和 SSE 长连接沿用原策略。本轮所有上游成功及故障样本来自可控上游，日常部署保持关闭。
+
+上轮保留的真实站点记录显示，授权站点目录曾返回 HTTP 200 和 4 个模型，最小 Responses 生成在直连及经 Relay 时均返回上游 429。该样本保留了错误归属和缺失用量，本轮没有向该站点发送请求。原有路由抽样也曾测得，会话首选被选中 849/1,024 次，空位比 4∶1 时空位多的账号被选中 832/1,024 次。抽样回归检查权重趋势，每次结果可不同。

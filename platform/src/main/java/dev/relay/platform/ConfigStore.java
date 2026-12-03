@@ -2,6 +2,7 @@ package dev.relay.platform;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -15,9 +16,12 @@ import java.util.UUID;
 class ConfigStore {
     static final int MAX_SNAPSHOT_BYTES=900 * 1024;
     private final Rows rows;
+    private final int offlineAfterSeconds;
 
-    ConfigStore(Rows rows) {
+    ConfigStore(Rows rows, @Value("${relay.gateway-offline-after-seconds:60}") int offlineAfterSeconds) {
         this.rows = rows;
+        if (offlineAfterSeconds < 1) throw new IllegalArgumentException("Gateway offline timeout must be positive");
+        this.offlineAfterSeconds = offlineAfterSeconds;
     }
 
     // All configuration writers acquire this lock before touching business rows. The
@@ -47,7 +51,7 @@ class ConfigStore {
         array(
                 state,
                 "pools",
-                "SELECT id,name,base_url,headers,enabled FROM pools WHERE NOT deleted ORDER BY id");
+                "SELECT id,name,base_url,headers,secret_headers_enc,enabled FROM pools WHERE NOT deleted ORDER BY id");
         array(
                 state,
                 "accounts",
@@ -85,8 +89,15 @@ class ConfigStore {
         versions.put(
                 "instances",
                 rows.list(
-                        "SELECT instance_id,version,status,occurred_at AS observed_at,message AS"
-                                + " error FROM instance_ack ORDER BY instance_id"));
+                        """
+                        SELECT i.instance_id,i.boot_id,i.boot_started_at,i.last_seen_at,i.config_version,
+                            coalesce(i.last_seen_at BETWEEN statement_timestamp() - (? * interval '1 second')
+                                AND statement_timestamp(),false) AS online,
+                            a.version,a.status,a.occurred_at AS observed_at,a.message AS error
+                        FROM gateway_instances i LEFT JOIN instance_ack a
+                            ON a.instance_id=i.instance_id AND a.boot_id=i.boot_id AND a.boot_started_at=i.boot_started_at
+                        ORDER BY i.instance_id
+                        """, offlineAfterSeconds));
         return versions;
     }
 

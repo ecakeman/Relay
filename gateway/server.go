@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -120,11 +119,18 @@ func (g *gateway) handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		v := g.view.Load()
-		if v == nil || g.coord.db.Ping(r.Context()).Err() != nil {
-			localError(w, "", 503, "not_ready")
-			return
+		status := g.journal.status()
+		code := 200
+		state := "ready"
+		var version int64
+		if v != nil {
+			version = v.version
 		}
-		writeJSON(w, 200, map[string]any{"status": "ready", "version": v.version, "instance_id": g.instance})
+		if v == nil || status.State == "throttled" || g.coord.db.Ping(r.Context()).Err() != nil {
+			code = 503
+			state = "not_ready"
+		}
+		writeJSON(w, code, map[string]any{"status": state, "version": version, "instance_id": g.instance, "boot_id": g.journal.boot.BootID, "journal": status})
 	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Relay-Request-Id", uuid.NewString())
@@ -137,13 +143,8 @@ func (g *gateway) handler() http.Handler {
 			localError(w, "", 401, "invalid_api_key")
 			return
 		}
-		names := make([]string, 0, len(view.models))
-		for name := range view.models {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		rows := make([]map[string]any, 0, len(names))
-		for _, name := range names {
+		rows := make([]map[string]any, 0, len(view.published))
+		for _, name := range view.published {
 			rows = append(rows, map[string]any{"id": name, "object": "model", "created": 0, "owned_by": "relay"})
 		}
 		writeJSON(w, 200, map[string]any{"object": "list", "data": rows})
@@ -168,6 +169,14 @@ func (g *gateway) serveModel(w http.ResponseWriter, r *http.Request, op operatio
 		return
 	}
 	rec := requestRecord{envelope: eventHeader("request_finished", g.instance), RequestID: id, MemberID: key.MemberID, KeyID: key.ID, Started: time.Now().UTC(), Protocol: op.protocol, Operation: op.name, ConfigVersion: v.version}
+	if err := g.journal.remember(rec); err != nil {
+		reason := "request_journal_unavailable"
+		if errors.Is(err, errJournalFull) {
+			reason = "journal_full"
+		}
+		localError(w, op.protocol, 503, reason)
+		return
+	}
 	defer func() {
 		if err := g.journal.finish(rec); err != nil {
 			slog.Error("request journal write failed", "request_id", id)
@@ -244,7 +253,11 @@ func (g *gateway) serveModel(w http.ResponseWriter, r *http.Request, op operatio
 	rec.PoolID, rec.AccountID, rec.OwnerID = selected.pool.ID, selected.account.ID, selected.account.OwnerID
 	if err := g.journal.remember(rec); err != nil {
 		rec.PoolID, rec.AccountID, rec.OwnerID = "", "", ""
-		reject(503, "request_journal_unavailable")
+		reason := "request_journal_unavailable"
+		if errors.Is(err, errJournalFull) {
+			reason = "journal_full"
+		}
+		reject(503, reason)
 		return
 	}
 	g.sample(ctx, "account", selected, &count)
@@ -276,6 +289,8 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 	for k, v := range selected.pool.Headers {
 		req.Header.Set(k, v)
 	}
+	// An explicit empty value suppresses net/http's synthetic Go User-Agent.
+	req.Header.Set("User-Agent", incoming.UserAgent())
 	if op.protocol == "messages" {
 		for _, h := range []string{"Anthropic-Version", "Anthropic-Beta"} {
 			if values := incoming.Header.Values(h); len(values) > 0 {
@@ -288,11 +303,17 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 		if req.Header.Get("Anthropic-Version") == "" {
 			req.Header.Set("Anthropic-Version", "2023-06-01")
 		}
-		req.Header.Set("X-Api-Key", selected.secret)
 	} else {
 		if beta := incoming.Header.Get("OpenAI-Beta"); beta != "" {
 			req.Header.Set("OpenAI-Beta", beta)
 		}
+	}
+	for name, value := range selected.pool.secretHeaders {
+		req.Header.Set(name, value)
+	}
+	if op.protocol == "messages" {
+		req.Header.Set("X-Api-Key", selected.secret)
+	} else {
 		req.Header.Set("Authorization", "Bearer "+selected.secret)
 	}
 	resp, err := g.httpClient.Do(req)
@@ -312,7 +333,14 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 	defer resp.Body.Close()
 	rec.Native.HTTPStatus = resp.StatusCode
 	_, bearer, _ := strings.Cut(incoming.Header.Get("Authorization"), " ")
-	o := nativeObserver{protocol: op.protocol, operation: op.name, native: &rec.Native, credentials: []string{selected.secret, bearer, incoming.Header.Get("X-Api-Key")}, bind: func(id string) {
+	credentials := []string{selected.secret, bearer, incoming.Header.Get("X-Api-Key")}
+	for _, value := range selected.pool.secretHeaders {
+		credentials = append(credentials, value)
+		if scheme, token, ok := strings.Cut(value, " "); ok && (strings.EqualFold(scheme, "Bearer") || strings.EqualFold(scheme, "Basic")) {
+			credentials = append(credentials, strings.TrimSpace(token))
+		}
+	}
+	o := nativeObserver{protocol: op.protocol, operation: op.name, native: &rec.Native, credentials: credentials, bind: func(id string) {
 		if err := g.coord.bindResponse(ctx, rec.MemberID, id, selected.scope); err != nil {
 			slog.Warn("could not bind upstream response", "request_id", rec.RequestID)
 		}
@@ -324,7 +352,7 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 		}
 	}
 	for _, h := range []string{"Content-Type", "Cache-Control", "Retry-After", "X-Request-Id", "Request-Id"} {
-		if value := resp.Header.Get(h); value != "" {
+		if value := resp.Header.Get(h); value != "" && !o.containsCredential(value) {
 			w.Header().Set(h, value)
 		}
 	}
@@ -336,9 +364,18 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 	if stream {
 		_ = http.NewResponseController(w).Flush()
 	}
-	err = copyNative(w, resp.Body, stream, &o)
+	protected := len(selected.pool.secretHeaders) != 0
+	httpFailure := resp.StatusCode < 200 || resp.StatusCode >= 300
 	switch {
-	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+	case protected && stream:
+		err = copyProtectedStream(w, resp.Body, &o, httpFailure)
+	case protected && httpFailure:
+		err = copyProtectedHTTPError(w, resp.Body, &o)
+	default:
+		err = copyNative(w, resp.Body, stream, &o)
+	}
+	switch {
+	case httpFailure:
 		rec.complete("upstream_error", "upstream_http", resp.StatusCode)
 	case o.failed:
 		rec.complete("upstream_error", "upstream_protocol_error", resp.StatusCode)

@@ -11,6 +11,7 @@ import Pager from './Pager.vue'
 import ResourceState from './ResourceState.vue'
 import ResourceSelect from './ResourceSelect.vue'
 const props = defineProps<{ model: Model }>()
+const emit = defineEmits<{ changed: [] }>()
 const session = useSession(),
   config = useConfig()
 const { data, error, loading, refresh, page, size } = usePage<Mapping>('/mappings', () => ({
@@ -38,6 +39,7 @@ function edit(m?: Mapping) {
   open.value = true
 }
 async function changed() {
+  emit('changed')
   await Promise.all([refresh(true), config.refresh()])
 }
 function save() {

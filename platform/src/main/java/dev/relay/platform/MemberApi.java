@@ -84,6 +84,11 @@ class MemberApi {
         return identity.member(actor.id());
     }
 
+    @PatchMapping("/auth/me")
+    ObjectNode rename(@RequestAttribute Identity.Actor actor, @RequestBody ObjectNode body) {
+        return identity.rename(actor, body);
+    }
+
     @GetMapping("/members")
     Rows.Page members(@RequestParam Map<String, String> query) {
         return identity.members(query);

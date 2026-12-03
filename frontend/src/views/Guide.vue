@@ -48,7 +48,7 @@ const base = `${window.location.origin}/v1`
         <tbody>
           <tr
             v-for="[label, method, path] in [
-              ['模型目录', 'GET', '/v1/models'],
+              ['已发布模型目录', 'GET', '/v1/models'],
               ['OpenAI Responses', 'POST', '/v1/responses'],
               ['OpenAI Chat Completions', 'POST', '/v1/chat/completions'],
               ['Anthropic Messages', 'POST', '/v1/messages'],

@@ -14,6 +14,10 @@ x-gateway: &gateway
     LISTEN_ADDR: ':8081'
     INSTANCE_ID: gateway-1
     LEASE_TTL: ${LEASE_TTL:-30s}
+    HEARTBEAT_INTERVAL: ${HEARTBEAT_INTERVAL:-15s}
+    JOURNAL_MAX_EVENTS: ${JOURNAL_MAX_EVENTS:-10000}
+    JOURNAL_MAX_BYTES: ${JOURNAL_MAX_BYTES:-268435456}
+    JOURNAL_MIN_FREE_BYTES: ${JOURNAL_MIN_FREE_BYTES:-134217728}
   depends_on:
     redis: {condition: service_healthy}
     topics: {condition: service_completed_successfully}
@@ -91,6 +95,7 @@ services:
       RELAY_MASTER_KEY: ${RELAY_MASTER_KEY}
       BOOTSTRAP_EMAIL: ${BOOTSTRAP_EMAIL:-admin@relay.local}
       BOOTSTRAP_PASSWORD: ${BOOTSTRAP_PASSWORD:?run scripts/init-env}
+      RELAY_GATEWAY_OFFLINE_AFTER_SECONDS: ${RELAY_GATEWAY_OFFLINE_AFTER_SECONDS:-60}
     depends_on:
       postgres: {condition: service_healthy}
       topics: {condition: service_completed_successfully}

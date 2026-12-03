@@ -26,6 +26,11 @@ class EventStore {
         if (!event.path("schema_version").isInt() || event.path("schema_version").intValue() != 1)
             throw ApiFault.invalid("Unknown event schema");
         UUID eventId = Fields.id(event, "event_id");
+        if ("relay.runtime-events".equals(topic) && "gateway_heartbeat".equals(kind)) {
+            // The projection is idempotent by boot/time. Avoid retaining an ID for every periodic tick.
+            heartbeat(event);
+            return;
+        }
         if (rows.db.update(
                         "INSERT INTO consumed_events(event_id) VALUES(?) ON CONFLICT DO NOTHING",
                         eventId)
@@ -39,23 +44,71 @@ class EventStore {
     }
 
     private void ack(JsonNode e) {
+        // Pre-upgrade journal records cannot identify a boot and cannot confirm its configuration.
+        if (!e.has("boot_id") && !e.has("boot_started_at")) return;
+        var boot = boot(e);
         var status = choice(e, "status", Set.of("applied", "rejected"));
         long version = integer(e, "version", 1, Long.MAX_VALUE);
         // Gateway messages can contain credential-adjacent diagnostics. Store a bounded
         // classification rather than persisting a free-form rejection or upstream body.
         String message = status.equals("rejected") ? "Configuration rejected by gateway" : null;
-        rows.db.update(
-                """
-                INSERT INTO instance_ack(instance_id,version,status,message,occurred_at,received_at) VALUES(?,?,?,?,?,now())
-                ON CONFLICT(instance_id) DO UPDATE SET version=excluded.version,status=excluded.status,message=excluded.message,
-                  occurred_at=excluded.occurred_at,received_at=now()
-                WHERE (instance_ack.version,instance_ack.occurred_at) <= (excluded.version,excluded.occurred_at)
-                """,
-                Fields.text(e, "instance_id", 160),
-                version,
-                status,
-                message,
-                time(e, "observed_at"));
+        lockInstance(boot.instance());
+        int saved = rows.db.update("""
+                WITH s(instance_id,boot_id,boot_started_at,occurred_at) AS
+                    (VALUES(?::text,?::uuid,?::timestamptz,?::timestamptz))
+                INSERT INTO instance_ack(instance_id,boot_id,boot_started_at,occurred_at,version,status,message,received_at)
+                SELECT s.*,?,?,?,statement_timestamp() FROM s LEFT JOIN gateway_instances i ON i.instance_id=s.instance_id
+                WHERE s.occurred_at <= statement_timestamp() AND (i.boot_id IS NULL OR
+                    (i.boot_id=s.boot_id AND i.boot_started_at=s.boot_started_at) OR
+                    (i.boot_id<>s.boot_id AND i.boot_started_at<s.boot_started_at))
+                ON CONFLICT(instance_id,boot_id) DO UPDATE SET version=excluded.version,status=excluded.status,message=excluded.message,
+                    occurred_at=excluded.occurred_at,received_at=excluded.received_at
+                WHERE instance_ack.boot_started_at=excluded.boot_started_at AND
+                    (instance_ack.version,instance_ack.occurred_at) < (excluded.version,excluded.occurred_at)
+                """, boot.instance(), boot.id(), boot.started(), boot.observed(), version, status, message);
+        if (saved > 0) {
+            // Across two Kafka topics the newest boot's ACK can precede its first heartbeat.
+            // Retain the current boot's ACK and at most one pending boot per instance.
+            rows.db.update("""
+                    DELETE FROM instance_ack a WHERE a.instance_id=? AND
+                        a.boot_id<>(SELECT boot_id FROM instance_ack WHERE instance_id=a.instance_id
+                                    ORDER BY boot_started_at DESC,boot_id DESC LIMIT 1) AND
+                        NOT EXISTS(SELECT 1 FROM gateway_instances i WHERE i.instance_id=a.instance_id AND i.boot_id=a.boot_id)
+                    """, boot.instance());
+        }
+    }
+
+    private record Boot(String instance, UUID id, OffsetDateTime started, OffsetDateTime observed) {}
+
+    private static Boot boot(JsonNode event) {
+        var started = time(event, "boot_started_at");
+        var observed = time(event, "observed_at");
+        if (started.isAfter(observed)) throw ApiFault.invalid("Invalid gateway observation time");
+        return new Boot(Fields.text(event, "instance_id", 160), Fields.id(event, "boot_id"), started, observed);
+    }
+
+    private void lockInstance(String instance) {
+        rows.db.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(?,1))", instance);
+    }
+
+    private void heartbeat(JsonNode event) {
+        var boot = boot(event);
+        long version = integer(event, "config_version", 0, Long.MAX_VALUE);
+        lockInstance(boot.instance());
+        int saved = rows.db.update("""
+                INSERT INTO gateway_instances AS i(instance_id,boot_id,boot_started_at,last_seen_at,config_version)
+                SELECT s.* FROM (VALUES(?::text,?::uuid,?::timestamptz,?::timestamptz,?::bigint))
+                    s(instance_id,boot_id,boot_started_at,last_seen_at,config_version)
+                WHERE s.last_seen_at<=statement_timestamp()
+                ON CONFLICT(instance_id) DO UPDATE SET boot_id=excluded.boot_id,boot_started_at=excluded.boot_started_at,
+                    last_seen_at=excluded.last_seen_at,config_version=excluded.config_version
+                WHERE i.boot_id IS NULL OR
+                    (i.boot_id=excluded.boot_id AND i.boot_started_at=excluded.boot_started_at AND i.last_seen_at<excluded.last_seen_at) OR
+                    (i.boot_id<>excluded.boot_id AND i.boot_started_at<excluded.boot_started_at)
+                """, boot.instance(), boot.id(), boot.started(), boot.observed(), version);
+        if (saved > 0) rows.db.update("""
+                DELETE FROM instance_ack WHERE instance_id=? AND boot_id<>? AND boot_started_at<=?
+                """, boot.instance(), boot.id(), boot.started());
     }
 
     private void request(JsonNode e) {

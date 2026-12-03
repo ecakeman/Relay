@@ -6,6 +6,8 @@ spring:
     password: ${DB_PASSWORD}
   jackson:
     property-naming-strategy: SNAKE_CASE
+    parser:
+      strict-duplicate-detection: true
   kafka:
     bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
     consumer:
@@ -32,6 +34,7 @@ server:
   error.include-message: never
 relay:
   master-key: ${RELAY_MASTER_KEY}
+  gateway-offline-after-seconds: ${RELAY_GATEWAY_OFFLINE_AFTER_SECONDS:60}
   bootstrap-email: ${BOOTSTRAP_EMAIL}
   bootstrap-password: ${BOOTSTRAP_PASSWORD}
   secure-cookie: ${RELAY_SECURE_COOKIE:false}

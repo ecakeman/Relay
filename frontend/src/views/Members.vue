@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElDialog } from 'element-plus'
+import { ElDialog, ElMessage } from 'element-plus'
 import { RefreshCw } from 'lucide-vue-next'
 import { api } from '../api'
-import { confirmAction, dateTime, usePage } from '../data'
+import { confirmAction, dateTime, useFormAction, usePage } from '../data'
 import { useConfig, useSession } from '../stores'
-import type { Member } from '../types'
+import type { Member, SessionMember } from '../types'
 import MemberKeys from '../components/MemberKeys.vue'
 import InviteMember from '../components/InviteMember.vue'
 import MemberContributions from '../components/MemberContributions.vue'
@@ -22,6 +22,21 @@ function contributions(member: Member) {
   showContributions.value = true
 }
 const { data, error, loading, refresh, page, size } = usePage<Member>('/members')
+const displayName = ref('')
+const { run, saving, error: profileError } = useFormAction()
+function editProfile() {
+  displayName.value = session.member?.name ?? ''
+  profileError.value = ''
+  tab.value = 'profile'
+}
+function saveProfile() {
+  void run(async () => {
+    session.member = await api.patch<SessionMember>('/auth/me', { name: displayName.value })
+    displayName.value = session.member.name
+    ElMessage.success('显示名称已保存')
+    await refresh(true)
+  })
+}
 function toggle(m: Member) {
   void confirmAction(`${m.enabled ? '停用' : '启用'}成员「${m.name}」？`, async () => {
     await api.patch(`/members/${m.id}`, { enabled: !m.enabled })
@@ -34,8 +49,18 @@ function toggle(m: Member) {
   <div class="tabs">
     <button :class="{ selected: tab === 'members' }" @click="tab = 'members'">团队成员</button
     ><button :class="{ selected: tab === 'keys' }" @click="tab = 'keys'">我的 API Key</button>
+    <button :class="{ selected: tab === 'profile' }" @click="editProfile">我的资料</button>
   </div>
   <MemberKeys v-if="tab === 'keys'" />
+  <section v-else-if="tab === 'profile' && session.member" class="section">
+    <div class="section-head"><h2>我的资料</h2></div>
+    <form class="form-grid profile-form" @submit.prevent="saveProfile">
+      <label>登录邮箱<input :value="session.member.email" type="email" readonly /></label>
+      <label>显示名称<input v-model.trim="displayName" maxlength="120" autocomplete="nickname" required /></label>
+      <div v-if="profileError" class="field-error" role="alert">{{ profileError }}</div>
+      <div><button class="primary" :disabled="saving || !displayName || displayName === session.member.name">保存名称</button></div>
+    </form>
+  </section>
   <section v-else class="section">
     <div class="section-head">
       <h2>团队目录</h2>
@@ -64,10 +89,7 @@ function toggle(m: Member) {
           </thead>
           <tbody>
             <tr v-for="m in data?.items" :key="m.id">
-              <td>
-                <b>{{ m.name }}</b
-                ><small class="under">{{ m.email }}</small>
-              </td>
+              <td><b>{{ m.name }}</b></td>
               <td>{{ m.role === 'admin' ? '管理员' : '成员' }}</td>
               <td>
                 <span class="badge" :class="m.enabled ? 'good' : 'muted'">{{

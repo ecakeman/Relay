@@ -69,6 +69,7 @@ class Http:
 class Stack:
     def __init__(self):
         self.project = "relay-check-" + uuid.uuid4().hex[:10]
+        self.built_images = []
         self.directory = tempfile.TemporaryDirectory(prefix=self.project)
         envfile = Path(self.directory.name) / "test.env"
         subprocess.run([ROOT / "scripts/init-env", envfile], check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
@@ -81,6 +82,10 @@ class Stack:
             "RELAY_MOCK_PORT": "0",
             "RELAY_SECOND_PORT": "0",
             "LEASE_TTL": "3s",
+            "HEARTBEAT_INTERVAL": "1s",
+            "RELAY_GATEWAY_OFFLINE_AFTER_SECONDS": "6",
+            "JOURNAL_MAX_EVENTS": "12",
+            "JOURNAL_MAX_BYTES": "1048576",
         }
         self.command = [
             "docker",
@@ -102,7 +107,10 @@ class Stack:
 
     def start(self, build):
         if build:
-            self.compose("build", "gateway", "platform", "frontend")
+            services = ("gateway", "platform", "frontend")
+            self.env["RELAY_IMAGE_PREFIX"] = self.project
+            self.built_images = [f"{self.project}-{service}:local" for service in services]
+            self.compose("build", *services)
         self.compose("up", "-d", "--no-build")
         self.web = Http(self.url("frontend", 80))
         self.gate = Http(self.url("gateway", 8081))
@@ -158,6 +166,28 @@ class Stack:
         )
 
     def read_topic(self, topic):
+        # Active heartbeat partitions never idle. Stop at the high-water mark
+        # captured for this assertion instead of following new records forever.
+        def offset(which):
+            result = self.compose(
+                "exec",
+                "-T",
+                "kafka",
+                "/opt/kafka/bin/kafka-get-offsets.sh",
+                "--bootstrap-server",
+                "kafka:9092",
+                "--topic",
+                topic,
+                "--time",
+                which,
+                capture_output=True,
+                text=True,
+            )
+            return int(result.stdout.strip().rsplit(":", 1)[1])
+
+        first, end = offset("earliest"), offset("latest")
+        if end <= first:
+            return []
         result = self.compose(
             "exec",
             "-T",
@@ -167,7 +197,12 @@ class Stack:
             "kafka:9092",
             "--topic",
             topic,
-            "--from-beginning",
+            "--partition",
+            "0",
+            "--offset",
+            str(first),
+            "--max-messages",
+            str(end - first),
             "--timeout-ms",
             "2000",
             capture_output=True,
@@ -180,4 +215,12 @@ class Stack:
         try:
             self.compose("down", "--volumes", "--remove-orphans", "--timeout", "4", stdout=subprocess.DEVNULL)
         finally:
+            for image in self.built_images:
+                if (
+                    subprocess.run(
+                        ["docker", "image", "inspect", image], check=False, capture_output=True
+                    ).returncode
+                    == 0
+                ):
+                    subprocess.run(["docker", "image", "rm", image], check=True, stdout=subprocess.DEVNULL)
             self.directory.cleanup()

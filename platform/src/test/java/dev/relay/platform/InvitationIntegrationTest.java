@@ -91,7 +91,7 @@ class InvitationIntegrationTest {
                                         .contentType("application/json")
                                         .content(body.toString()))
                         .andExpect(status().isOk())
-                        .andExpect(jsonPath("$.name").value(email))
+                        .andExpect(jsonPath("$.name").value(email.substring(0, email.indexOf('@'))))
                         .andExpect(jsonPath("$.email").value(email))
                         .andExpect(jsonPath("$.role").value("member"))
                         .andReturn()

@@ -11,11 +11,12 @@ import type {
   Model,
   Pool,
   RequestDetail,
+  SessionMember,
   Usage,
 } from '../src/types'
 
 const now = new Date().toISOString()
-const member: Member = {
+const member: SessionMember = {
   id: 'me',
   name: '小林',
   role: 'admin',
@@ -28,6 +29,7 @@ const pool: Pool = {
   name: '北岸站',
   base_url: 'https://upstream.invalid/v1',
   headers: {},
+  secret_header_names: [],
   enabled: true,
   created_at: now,
   config_version: 5,
@@ -62,6 +64,9 @@ const model: Model = {
   enabled: true,
   created_at: now,
   config_version: 5,
+  published: false,
+  enabled_account_count: 0,
+  availability: 'no_accounts',
 }
 const request: RequestDetail = {
   request_id: 'req-one',
@@ -108,9 +113,13 @@ const usage: Usage = {
   trend: [{ day: '2026-12-03', requests: 1, succeeded: 0, upstream_errors: 1 }],
 }
 
+function publicMember({ id, name, role, enabled, created_at }: Member): Member {
+  return { id, name, role, enabled, created_at }
+}
+
 export class ApiFixture {
-  member: Member | null = { ...member }
-  members = [{ ...member }, { ...member, id: 'owner', name: '小陈', role: 'member' as const }]
+  member: SessionMember | null = { ...member }
+  members = [publicMember(member), publicMember({ ...member, id: 'owner', name: '小陈', role: 'member' })]
   pools = [{ ...pool }]
   accounts = [{ ...account }]
   models = [{ ...model }]
@@ -124,7 +133,8 @@ export class ApiFixture {
   config: ConfigStatus = {
     version: 5,
     published_version: 5,
-    instances: [{ instance_id: 'gw-one', version: 4, status: 'applied', observed_at: now, error: null }],
+    instances: [{ instance_id: 'gw-one', boot_id: 'boot-one', online: true, config_version: 4,
+      last_seen_at: now, version: 4, status: 'applied', observed_at: now, error: null }],
   }
   calls: Array<{ method: string; path: string; query: URLSearchParams; body: Record<string, unknown> }> =
     []
@@ -147,6 +157,12 @@ export class ApiFixture {
         this.resume = resolve
       })
     if (this.errorPath === path) return send({ error: { message: '测试中的读取失败' } }, 502)
+    if (path === '/auth/me' && method === 'PATCH' && this.member) {
+      this.member.name = String(body.name)
+      const match = this.members.find(m => m.id === this.member!.id)!
+      match.name = this.member.name
+      return send(this.member)
+    }
     if (path === '/auth/me')
       return this.member ? send(this.member) : send({ error: { message: '未登录' } }, 401)
     if (path === '/auth/login') {
@@ -163,8 +179,9 @@ export class ApiFixture {
         return send({ error: { code: 'invalid_invite', message: 'Invitation code is invalid or already used' } }, 400)
       }
       this.invitation = null
-      this.member = { ...member, id: 'invited', name: String(body.email), email: String(body.email), role: 'member' }
-      this.members.push(this.member)
+      const email = String(body.email)
+      this.member = { ...member, id: 'invited', name: String(body.name ?? email.split('@')[0]), email, role: 'member' }
+      this.members.push(publicMember(this.member))
       return send(this.member)
     }
     if (path === '/auth/logout') {
@@ -184,9 +201,31 @@ export class ApiFixture {
     }
     if (path === '/runtime/history') return paginate([])
     if (path === '/members') return paginate(this.members)
-    if (path === '/pools') return paginate(this.pools)
+    if (path === '/pools' && method === 'GET') return paginate(this.pools)
+    if ((path === '/pools' && method === 'POST') || (path.startsWith('/pools/') && method === 'PATCH')) {
+      const p = method === 'POST'
+        ? { ...pool, id: `pool-${this.pools.length + 1}`, secret_header_names: [] as string[] }
+        : this.pools.find(item => `/pools/${item.id}` === path)!
+      if (method === 'POST') this.pools.push(p)
+      Object.assign(p, { name: body.name, base_url: body.base_url, headers: body.headers })
+      const names = new Set(p.secret_header_names)
+      for (const key of Object.keys(body.secret_headers ?? {})) names.add(key)
+      for (const key of (body.remove_secret_headers ?? []) as string[]) names.delete(key)
+      p.secret_header_names = [...names]
+      return send(p)
+    }
     if (path === '/models') return paginate(this.models)
-    if (path === '/mappings') return paginate(this.mappings)
+    if (path === '/mappings' && method === 'GET')
+      return paginate(this.mappings.filter(m => !query.get('model_id') || query.get('model_id') === m.model_id))
+    if (path === '/mappings' && method === 'POST') {
+      const mapping: Mapping = { id: 'mapping-new', model_id: String(body.model_id), pool_id: String(body.pool_id),
+        protocol: body.protocol as Mapping['protocol'], capabilities: [], upstream_model: String(body.upstream_model),
+        enabled: true, config_version: 5, created_at: now }
+      this.mappings.push(mapping)
+      const m = this.models.find(item => item.id === mapping.model_id)!
+      m.published = true
+      return send(mapping, 201)
+    }
     if (path === '/accounts' && method === 'GET')
       return paginate(
         this.accounts.filter((a) => !query.get('pool_id') || query.get('pool_id') === a.pool_id),
@@ -216,12 +255,13 @@ export class ApiFixture {
       this.keys[0].enabled = false
       return route.fulfill({ status: 204 })
     }
-    if (path === '/requests')
-      return paginate(
-        this.requests.filter((r) => !query.get('status') || r.status === query.get('status')),
-      )
-    if (path.startsWith('/requests/')) {
-      const found = this.requests.find((r) => `/requests/${r.request_id}` === path)
+    if (path === '/requests' || path.startsWith('/requests/')) {
+      const requests = this.requests.map(r => ({ ...r,
+        member_name: this.members.find(m => m.id === r.member_id)?.name ?? null,
+        owner_name: this.members.find(m => m.id === r.owner_id)?.name ?? null,
+      }))
+      if (path === '/requests') return paginate(requests.filter(r => !query.get('status') || r.status === query.get('status')))
+      const found = requests.find((r) => `/requests/${r.request_id}` === path)
       return found ? send(found) : send({ error: { message: '记录不存在' } }, 404)
     }
     return send({ error: { message: '未识别的测试请求' } }, 404)

@@ -28,7 +28,7 @@ class Identity implements ApplicationRunner {
 
     record Login(ObjectNode member, String token) {}
 
-    private static final String MEMBER = "id,name,email,role,enabled,created_at";
+    private static final String MEMBER = "id,name,role,enabled,created_at";
     private static final String KEY = "id,name,prefix,enabled,created_at";
     private final Rows rows;
     private final Credentials credentials;
@@ -94,6 +94,13 @@ class Identity implements ApplicationRunner {
     @Transactional
     public Login register(JsonNode body) {
         String email = Fields.email(body);
+        String name = email.substring(0, email.indexOf('@'));
+        if (name.codePointCount(0, name.length()) > 120) name = name.substring(0, name.offsetByCodePoints(0, 120));
+        if (body.hasNonNull("name")) {
+            JsonNode provided = body.get("name");
+            if (!provided.isTextual()) throw ApiFault.invalid("name must be text");
+            if (!provided.textValue().isBlank()) name = Fields.name(body);
+        }
         String password = Fields.text(body, "password", 256);
         String code = Fields.text(body, "invite_code", 128).strip();
         var invitations = rows.db.query(
@@ -108,7 +115,7 @@ class Identity implements ApplicationRunner {
         rows.db.update(
                 "INSERT INTO members(id,name,email,password_hash,role) VALUES(?,?,?,?, 'member')",
                 member,
-                email,
+                name,
                 email,
                 hash);
         rows.db.update(
@@ -149,7 +156,14 @@ class Identity implements ApplicationRunner {
     }
 
     ObjectNode member(UUID id) {
-        return rows.one("SELECT " + MEMBER + " FROM members WHERE id=?", id);
+        return rows.one("SELECT " + MEMBER + ",email FROM members WHERE id=?", id);
+    }
+
+    @Transactional
+    public ObjectNode rename(Actor actor, JsonNode body) {
+        String name = Fields.name(body);
+        rows.db.update("UPDATE members SET name=? WHERE id=?", name, actor.id());
+        return member(actor.id());
     }
 
     Rows.Page members(Map<String, String> query) {
@@ -168,7 +182,7 @@ class Identity implements ApplicationRunner {
             throw ApiFault.missing();
         if (!enabled) rows.db.update("DELETE FROM web_sessions WHERE member_id=?", id);
         config.snapshot(version, "member", id, "update");
-        return member(id);
+        return rows.one("SELECT " + MEMBER + " FROM members WHERE id=?", id);
     }
 
     Rows.Page keys(Actor actor, Map<String, String> query) {

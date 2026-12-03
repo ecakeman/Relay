@@ -277,20 +277,28 @@ class PlatformIntegrationTest {
                                                         .longValue())
                                         .isGreaterThanOrEqualTo(v));
         String first = "verify-A-" + UUID.randomUUID(), second = "verify-B-" + UUID.randomUUID();
-        for (String instance : new String[] {first, second})
+        var starts = Instant.now().minusSeconds(2).toString();
+        var boots = Map.of(first, UUID.randomUUID().toString(), second, UUID.randomUUID().toString());
+        for (String instance : new String[] {first, second}) {
+            deliver("relay.runtime-events", instance, event("gateway_heartbeat")
+                    .put("instance_id", instance).put("boot_id", boots.get(instance)).put("boot_started_at", starts)
+                    .put("config_version", v).put("observed_at", Instant.now().toString()));
             deliver(
                     "relay.config-ack",
                     instance,
                     event("config_ack")
                             .put("instance_id", instance)
+                            .put("boot_id", boots.get(instance)).put("boot_started_at", starts)
                             .put("version", v)
                             .put("status", "applied")
                             .put("observed_at", Instant.now().toString()));
+        }
         deliver(
                 "relay.config-ack",
                 first,
                 event("config_ack")
                         .put("instance_id", first)
+                        .put("boot_id", boots.get(first)).put("boot_started_at", starts)
                         .put("version", v - 1)
                         .put("status", "rejected")
                         .put("observed_at", Instant.now().toString()));

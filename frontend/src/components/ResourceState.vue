@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { dateTime, runtimeLabels, stale } from '../data'
+import { dateTime, gatewaySync, runtimeLabels, stale } from '../data'
 import { useConfig } from '../stores'
 import type { Runtime } from '../types'
 const props = defineProps<{
@@ -14,11 +14,12 @@ const sync = computed(() => {
   const v = props.version
   const s = config.status
   if (!s || config.error || v == null) return { text: '同步未知', tone: 'muted' }
+  const online = s.instances.filter(i => i.online)
+  if (!online.length) return { text: '无在线网关', tone: 'muted' }
   if (v > s.published_version) return { text: '待发布', tone: 'warn' }
-  if (s.instances.some((i) => i.status === 'rejected' && i.version >= v))
-    return { text: '应用失败', tone: 'bad' }
-  if (s.instances.length && s.instances.every((i) => i.status === 'applied' && i.version >= v))
-    return { text: '已应用', tone: 'good' }
+  const states = online.map(i => gatewaySync(i, v, s.version))
+  if (states.includes('failed')) return { text: '应用失败', tone: 'bad' }
+  if (states.every(state => state === 'applied')) return { text: '已应用', tone: 'good' }
   return { text: '待应用', tone: 'warn' }
 })
 </script>

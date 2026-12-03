@@ -1,5 +1,6 @@
 """Controllable native-protocol upstream used only by the Compose test profile."""
 
+import hashlib
 import json
 import select
 import socket
@@ -69,6 +70,10 @@ class Upstream(BaseHTTPRequestHandler):
                 "account": account.removeprefix("fixture-account-"),
                 "model": body.get("model"),
                 "pool_header": self.headers.get("X-Fixture-Pool"),
+                "tenant_digest": hashlib.sha256(self.headers["X-Tenant-Token"].encode()).hexdigest()
+                if "X-Tenant-Token" in self.headers
+                else None,
+                "user_agent": self.headers.get("User-Agent"),
                 "experimental": self.headers.get("anthropic-beta"),
                 "version": self.headers.get("anthropic-version"),
                 "private_header": self.headers.get("X-Private-Probe"),
@@ -80,7 +85,24 @@ class Upstream(BaseHTTPRequestHandler):
                 ),
             }
         try:
-            if b"probe:http_error" in content:
+            if b"probe:tenant_error" in content:
+                # Build only the known fixture from the caller's test nonce.
+                metadata = body.get("metadata")
+                nonce = metadata.get("user_id") if isinstance(metadata, dict) else None
+                marker = f"fixture-tenant-{nonce}"
+                if (
+                    not isinstance(nonce, str)
+                    or len(nonce) != 32
+                    or self.headers.get("X-Tenant-Token") != marker
+                ):
+                    self.reply(409, {"error": {"type": "fixture_mismatch"}})
+                    return
+                error = {"type": "invalid_request_error", "code": marker, "message": "Invalid " + marker}
+                if body.get("stream"):
+                    self.stream(body, content, error)
+                else:
+                    self.reply(400, {"error": error})
+            elif b"probe:http_error" in content:
                 self.reply(
                     400,
                     {
@@ -162,7 +184,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(f"data: {data}\n\n".encode())
         self.wfile.flush()
 
-    def stream(self, body, raw):
+    def stream(self, body, raw, fixture_error=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
@@ -179,11 +201,12 @@ class Upstream(BaseHTTPRequestHandler):
                     return
         if b"probe:interrupt" in raw:
             return
-        if b"probe:sse_error" in raw:
+        if fixture_error or b"probe:sse_error" in raw:
             self.data(
                 {
                     "type": "error",
-                    "error": {"type": "overloaded_error", "code": "overloaded", "message": "Busy"},
+                    "error": fixture_error
+                    or {"type": "overloaded_error", "code": "overloaded", "message": "Busy"},
                 },
                 "error",
             )

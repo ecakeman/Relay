@@ -63,7 +63,7 @@ class InvitationMigrationTest {
                         key,
                         member);
 
-                var result = Flyway.configure().dataSource(ds).schemas(schema).load().migrate();
+                var result = Flyway.configure().dataSource(ds).schemas(schema).target("2").load().migrate();
                 assertThat(result.migrationsExecuted).isOne();
                 assertThat(db.queryForObject("SELECT count(*) FROM invitations", Integer.class))
                         .isZero();

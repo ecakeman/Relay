@@ -13,11 +13,11 @@ import java.util.UUID;
 @Service
 class Catalog {
     enum Resource {
-        POOL("pools", "id,name,base_url,headers,enabled,created_at,config_version"),
+        POOL("pools", "id,name,base_url,headers,secret_header_names,enabled,created_at,config_version"),
         ACCOUNT(
                 "accounts",
                 "id,pool_id,owner_id,name,max_concurrency,enabled,created_at,config_version"),
-        MODEL("models", "id,name,enabled,created_at,config_version"),
+        MODEL("models", "id,name,enabled,created_at,config_version,published,enabled_account_count,availability"),
         MAPPING(
                 "mappings",
                 "id,pool_id,model_id,upstream_model,protocol,capabilities,enabled,created_at,config_version");
@@ -32,6 +32,8 @@ class Catalog {
         String label() {
             return name().toLowerCase(java.util.Locale.ROOT);
         }
+
+        String readTable() { return this == MODEL ? "model_catalog" : table; }
 
         String projection() {
             if (this != ACCOUNT && this != POOL) return columns;
@@ -61,7 +63,7 @@ class Catalog {
     }
 
     Rows.Page list(Resource resource, Map<String, String> query) {
-        StringBuilder from = new StringBuilder("FROM " + resource.table + " r WHERE NOT deleted");
+        StringBuilder from = new StringBuilder("FROM " + resource.readTable() + " r WHERE NOT deleted");
         List<Object> args = new ArrayList<>();
         if (resource == Resource.ACCOUNT || resource == Resource.MAPPING) {
             var filters =
@@ -82,7 +84,7 @@ class Catalog {
                 "SELECT "
                         + resource.projection()
                         + " FROM "
-                        + resource.table
+                        + resource.readTable()
                         + " r WHERE id=? AND NOT deleted",
                 id);
     }
@@ -99,39 +101,7 @@ class Catalog {
         data.setAll(body);
         boolean enabled = Fields.enabled(data, true);
         switch (resource) {
-            case POOL -> {
-                String name = Fields.name(data), url = Fields.url(data);
-                if(!create && !sameOrigin(previous.path("base_url").textValue(),url)
-                        && Boolean.TRUE.equals(rows.db.queryForObject("SELECT EXISTS(SELECT 1 FROM accounts WHERE pool_id=? AND NOT deleted)",Boolean.class,id)))
-                    throw ApiFault.conflict("Withdraw contributed accounts before changing the upstream origin");
-                String headers =
-                        Fields.headers(
-                                        data.has("headers")
-                                                ? data.get("headers")
-                                                : rows.json.createObjectNode())
-                                .toString();
-                if (create)
-                    rows.db.update(
-                            "INSERT INTO pools(name,base_url,headers,enabled,config_version,id)"
-                                    + " VALUES(?,?,?::jsonb,?,?,?)",
-                            name,
-                            url,
-                            headers,
-                            enabled,
-                            version,
-                            id);
-                else
-                    rows.db.update(
-                            "UPDATE pools SET"
-                                + " name=?,base_url=?,headers=?::jsonb,enabled=?,config_version=?"
-                                + " WHERE id=?",
-                            name,
-                            url,
-                            headers,
-                            enabled,
-                            version,
-                            id);
-            }
+            case POOL -> savePool(id, previous, data, create, enabled, version);
             case MODEL -> {
                 String name = Fields.name(data);
                 if (create)
@@ -198,6 +168,30 @@ class Catalog {
         // Both URLs have normalized lowercase scheme/host and no explicit default port.
         var a=java.net.URI.create(left); var b=java.net.URI.create(right);
         return a.getScheme().equals(b.getScheme()) && a.getRawAuthority().equals(b.getRawAuthority());
+    }
+
+    private void savePool(UUID id, ObjectNode previous, ObjectNode data, boolean create, boolean enabled, long version) {
+        String name = Fields.name(data), url = Fields.url(data);
+        if (!create && !sameOrigin(previous.path("base_url").textValue(), url)
+                && Boolean.TRUE.equals(rows.db.queryForObject(
+                        "SELECT EXISTS(SELECT 1 FROM accounts WHERE pool_id=? AND NOT deleted)", Boolean.class, id)))
+            throw ApiFault.conflict("Withdraw contributed accounts before changing the upstream origin");
+        var ordinary = Fields.headers(data.has("headers") ? data.get("headers") : rows.json.createObjectNode());
+        String ciphertext = create ? null : rows.db.queryForObject(
+                "SELECT secret_headers_enc FROM pools WHERE id=?", String.class, id);
+        var prior = credentials.openPoolHeaders(id, ciphertext, rows.json);
+        var merged = Fields.mergeSecretHeaders(prior, data, ordinary);
+        if (!merged.equals(prior)) ciphertext = credentials.sealPoolHeaders(id, merged);
+        var names = rows.json.createArrayNode();
+        merged.fieldNames().forEachRemaining(names::add);
+        String sql = create ? """
+                INSERT INTO pools(name,base_url,headers,secret_header_names,secret_headers_enc,enabled,config_version,id)
+                VALUES(?,?,?::jsonb,?::jsonb,?,?,?,?)
+                """ : """
+                UPDATE pools SET name=?,base_url=?,headers=?::jsonb,secret_header_names=?::jsonb,
+                    secret_headers_enc=?,enabled=?,config_version=? WHERE id=?
+                """;
+        rows.db.update(sql, name, url, ordinary.toString(), names.toString(), ciphertext, enabled, version, id);
     }
 
     private void saveAccount(

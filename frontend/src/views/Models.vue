@@ -10,6 +10,13 @@ import ListState from '../components/ListState.vue'
 import ModelMappings from '../components/ModelMappings.vue'
 import Pager from '../components/Pager.vue'
 import ResourceState from '../components/ResourceState.vue'
+const availability: Record<Model['availability'], { text: string; tone: string }> = {
+  available: { text: '有可用容量', tone: 'good' },
+  no_accounts: { text: '无启用账号', tone: 'muted' },
+  at_capacity: { text: '暂时满载', tone: 'warn' },
+  unhealthy: { text: '全部资源异常', tone: 'bad' },
+  unknown: { text: '无最新观测', tone: 'muted' },
+}
 const session = useSession(),
   config = useConfig()
 const { data, error, loading, refresh, page, size } = usePage<Model>('/models')
@@ -75,6 +82,9 @@ function remove(m: Model) {
             <tr>
               <th>模型名称</th>
               <th>管理状态</th>
+              <th>目录发布</th>
+              <th>启用账号</th>
+              <th>资源可用性</th>
               <th>配置同步</th>
               <th>创建时间</th>
               <th v-if="session.admin">操作</th>
@@ -93,6 +103,10 @@ function remove(m: Model) {
                   </button>
                 </td>
                 <td><ResourceState kind="management" :enabled="m.enabled" /></td>
+                <td><span class="badge" :class="m.published ? 'good' : 'muted'">{{ m.published ? '已发布' : '未发布' }}</span>
+                  <small v-if="m.published" class="under">已配置有效映射</small></td>
+                <td>{{ m.enabled_account_count }}</td>
+                <td><span class="badge" :class="availability[m.availability].tone">{{ availability[m.availability].text }}</span></td>
                 <td><ResourceState kind="sync" :version="m.config_version" /></td>
                 <td>{{ dateTime(m.created_at) }}</td>
                 <td v-if="session.admin">
@@ -117,8 +131,8 @@ function remove(m: Model) {
                 </td>
               </tr>
               <tr v-if="expanded === m.id">
-                <td class="nested-cell" :colspan="session.admin ? 5 : 4">
-                  <ModelMappings :model="m" />
+                <td class="nested-cell" :colspan="session.admin ? 8 : 7">
+                  <ModelMappings :model="m" @changed="refresh(true)" />
                 </td></tr
             ></template>
           </tbody>

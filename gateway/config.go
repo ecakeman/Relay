@@ -29,11 +29,14 @@ type apiKey struct {
 }
 
 type pool struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	BaseURL string            `json:"base_url"`
-	Headers map[string]string `json:"headers"`
-	Enabled bool              `json:"enabled"`
+	ID               string            `json:"id"`
+	Name             string            `json:"name"`
+	BaseURL          string            `json:"base_url"`
+	Headers          map[string]string `json:"headers"`
+	Enabled          bool              `json:"enabled"`
+	SecretHeadersEnc string            `json:"secret_headers_enc"`
+	secretHeaders    map[string]string
+	legacyHeaders    bool
 }
 
 type account struct {
@@ -86,11 +89,12 @@ type route struct {
 }
 
 type catalog struct {
-	version  int64
-	keys     map[string]apiKey
-	models   map[string]model
-	routes   map[[2]string][]route
-	accounts []account
+	version   int64
+	keys      map[string]apiKey
+	models    map[string]model
+	published []string
+	routes    map[[2]string][]route
+	accounts  []account
 }
 
 func newAEAD(encoded string) (cipher.AEAD, error) {
@@ -140,16 +144,8 @@ func (s snapshot) compile(aead cipher.AEAD) (*catalog, error) {
 		if _, ok := pools[p.ID]; ok || p.ID == "" {
 			return nil, errors.New("invalid pool identity")
 		}
-		if len(p.Headers) > 32 {
-			return nil, errors.New("too many pool headers")
-		}
-		headerNames := make(map[string]bool, len(p.Headers))
-		for name, value := range p.Headers {
-			canonical := strings.ToLower(name)
-			if headerNames[canonical] || !safeFixedHeader(name, value) {
-				return nil, errors.New("invalid or protected pool header")
-			}
-			headerNames[canonical] = true
+		if err := p.openHeaders(aead); err != nil {
+			return nil, err
 		}
 		pools[p.ID] = p
 	}
@@ -187,14 +183,19 @@ func (s snapshot) compile(aead cipher.AEAD) (*catalog, error) {
 		}
 		accounts[p.ID] = append(accounts[p.ID], route{pool: p, account: a, secret: string(plain)})
 	}
+	published := map[string]bool{}
 	for _, m := range s.Mappings {
 		model, ok := models[m.ModelID]
-		_, exists := pools[m.PoolID]
+		p, exists := pools[m.PoolID]
 		if !ok || !exists || m.Upstream == "" || !slices.Contains([]string{"chat", "responses", "messages"}, m.Protocol) {
 			return nil, errors.New("invalid model mapping")
 		}
-		if !m.Enabled || !model.Enabled {
+		if !m.Enabled || !model.Enabled || !p.Enabled {
 			continue
+		}
+		if !published[model.Name] {
+			published[model.Name] = true
+			c.published = append(c.published, model.Name)
 		}
 		key := [2]string{model.Name, m.Protocol}
 		for _, r := range accounts[m.PoolID] {
@@ -202,7 +203,7 @@ func (s snapshot) compile(aead cipher.AEAD) (*catalog, error) {
 			r.model = model
 			// A response reference may only travel back to the same upstream
 			// namespace, even after an administrator edits a pool or mapping.
-			identity, err := json.Marshal([]any{r.account.ID, r.pool.ID, r.pool.BaseURL, r.pool.Headers, digest(r.secret), model.ID, m.Protocol, m.Upstream})
+			identity, err := json.Marshal([]any{r.account.ID, r.pool.ID, r.pool.BaseURL, r.pool.scopeHeaders(), digest(r.secret), model.ID, m.Protocol, m.Upstream})
 			if err != nil {
 				return nil, err
 			}
@@ -210,6 +211,7 @@ func (s snapshot) compile(aead cipher.AEAD) (*catalog, error) {
 			c.routes[key] = append(c.routes[key], r)
 		}
 	}
+	slices.Sort(c.published)
 	return c, nil
 }
 

@@ -1,16 +1,21 @@
 package dev.relay.platform;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.net.URI;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
 final class Fields {
     private static final Pattern HEADER = Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]+");
+    private static final Pattern SECRET_NAME = Pattern.compile(
+            "auth|secret|token|password|passwd|credential|apikey|accesskey|privatekey|signingkey|signature|sessionkey|key$");
+    private static final Pattern SECRET_WORD = Pattern.compile("(?:^|[^a-z0-9])(?:key|pwd|session)(?:[^a-z0-9]|$)");
     private static final Set<String> RESERVED =
             Set.of(
                     "authorization",
@@ -110,6 +115,10 @@ final class Fields {
     }
 
     static JsonNode headers(JsonNode value) {
+        return headers(value, false);
+    }
+
+    static JsonNode headers(JsonNode value, boolean secret) {
         if (value == null || !value.isObject() || value.size() > 32)
             throw ApiFault.invalid("Invalid headers");
         Set<String> names = new HashSet<>();
@@ -117,20 +126,60 @@ final class Fields {
                 .forEachRemaining(
                         field -> {
                             String name = field.getKey();
-                            String normalized = name.toLowerCase(Locale.ROOT);
+                            String normalized = headerName(name);
                             var content = field.getValue();
-                            if (!HEADER.matcher(name).matches()
-                                    || name.length() > 128
-                                    || !names.add(normalized)
-                                    || RESERVED.contains(normalized)
-                                    || normalized.startsWith("x-relay-")
-                                    || normalized.startsWith("x-forwarded-")
+                            if (!names.add(normalized)
+                                    || (!secret && sensitiveName(normalized))
                                     || !content.isTextual()
                                     || content.textValue().length() > 2048
                                     || content.textValue().chars().anyMatch(c -> c < 32 || c > 126))
                                 throw ApiFault.invalid("Invalid or protected upstream header");
                         });
         return value;
+    }
+
+    private static boolean sensitiveName(String lowerName) {
+        return SECRET_NAME.matcher(lowerName.replaceAll("[^a-z0-9]", "")).find()
+                || SECRET_WORD.matcher(lowerName).find();
+    }
+
+    private static String headerName(String name) {
+        String normalized = name.toLowerCase(Locale.ROOT);
+        if (name.length() > 128 || !HEADER.matcher(name).matches() || RESERVED.contains(normalized)
+                || normalized.startsWith("x-relay-") || normalized.startsWith("x-forwarded-"))
+            throw ApiFault.invalid("Invalid or protected upstream header");
+        return normalized;
+    }
+
+    static ObjectNode mergeSecretHeaders(ObjectNode previous, ObjectNode body, JsonNode ordinary) {
+        var merged = new TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
+        previous.fields().forEachRemaining(entry -> merged.put(entry.getKey(), entry.getValue().textValue()));
+        Set<String> changed = new HashSet<>();
+        if (body.has("secret_headers")) {
+            var updates = headers(body.get("secret_headers"), true).fields();
+            updates.forEachRemaining(entry -> {
+                String name = entry.getKey(), value = entry.getValue().textValue();
+                changed.add(name.toLowerCase(Locale.ROOT));
+                if (!value.isBlank()) merged.put(name, value);
+                else if (!merged.containsKey(name)) throw ApiFault.invalid("Missing secret header value");
+            });
+        }
+        if (body.has("remove_secret_headers")) {
+            var removals = body.get("remove_secret_headers");
+            if (!removals.isArray() || removals.size() > 32) throw ApiFault.invalid("Invalid secret header removal");
+            for (var item : removals) {
+                if (!item.isTextual() || !changed.add(headerName(item.textValue())))
+                    throw ApiFault.invalid("Invalid or conflicting secret header removal");
+                merged.remove(item.textValue());
+            }
+        }
+        if (ordinary.size() + merged.size() > 32) throw ApiFault.invalid("At most 32 pool headers are allowed");
+        ordinary.fieldNames().forEachRemaining(name -> {
+            if (merged.containsKey(name)) throw ApiFault.invalid("Conflicting ordinary and secret header");
+        });
+        var result = previous.objectNode();
+        merged.forEach(result::put);
+        return result;
     }
 
     static JsonNode capabilities(JsonNode value) {

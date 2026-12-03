@@ -1,12 +1,14 @@
 """Run real service integration in disposable volumes. Execute inside Linux/WSL."""
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from threading import Barrier
 
 from harness import ROOT, Http, Stack, wait
@@ -29,7 +31,10 @@ class RelayChecks:
             applied = {
                 row["instance_id"]
                 for row in result["instances"]
-                if row["version"] == target and row["status"] == "applied"
+                if row["online"]
+                and row["version"] == target
+                and row["config_version"] == target
+                and row["status"] == "applied"
             }
             return (
                 target
@@ -92,6 +97,9 @@ class RelayChecks:
         assert replay["error"]["code"] == "invalid_invite"
         assert self.web.json("/api/members")["total"] == 2
         assert self.contributor["role"] == "member" and self.contributor["email"] == email
+        assert self.contributor["name"] == email.split("@")[0]
+        directory = self.team.json("/api/members")["items"]
+        assert all(set(row) == {"id", "name", "role", "enabled", "created_at"} for row in directory)
         assert self.team.json("/api/auth/me")["id"] == self.contributor["id"]
         self.team.raw("/api/auth/logout", "POST", expected=(204,))
         self.team.raw("/api/auth/me", expected=(401,))
@@ -104,6 +112,7 @@ class RelayChecks:
         )
 
     def setup(self):
+        self.tenant = uuid.uuid4().hex
         self.pool = self.web.json(
             "/api/pools",
             "POST",
@@ -112,10 +121,15 @@ class RelayChecks:
                 "base_url": "http://mock:8000/v1",
                 "enabled": True,
                 "headers": {"X-Fixture-Pool": "configured"},
+                "secret_headers": {"X-Tenant-Token": self.tenant},
             },
         )["id"]
         pools = self.team.json("/api/pools")
         assert {row["id"] for row in pools["items"]} == {self.pool}
+        assert pools["items"][0]["secret_header_names"] == ["X-Tenant-Token"]
+        assert self.tenant not in json.dumps(pools)
+        assert self.tenant not in self.stack.sql("SELECT row_to_json(p)::text FROM pools p")
+        assert self.tenant not in self.stack.sql("SELECT payload FROM config_outbox")
         self.web.raw(
             "/api/pools/" + self.pool,
             "PATCH",
@@ -185,11 +199,21 @@ class RelayChecks:
 
         return wait("Java request record " + ident, check)
 
+    def wait_consumed(self, event_id):
+        event_id = uuid.UUID(event_id)
+        wait(
+            "Java consumption of event " + str(event_id),
+            lambda: (
+                self.stack.sql(f"SELECT EXISTS(SELECT 1 FROM consumed_events WHERE event_id='{event_id}')")
+                == "t"
+            ),
+        )
+
     def protocols(self):
         raw, cid = self.invoke(
             "chat/completions",
             self.payload("sensitive-fixture-transcript"),
-            headers={**self.headers(), "X-Private-Probe": "private"},
+            headers={**self.headers(), "X-Private-Probe": "private", "User-Agent": "Relay integration/1.0"},
         )
         assert json.loads(raw)["choices"][0]["message"]["content"] == "OK"
         last = self.stack.mock.json("/control")["last"]
@@ -198,6 +222,8 @@ class RelayChecks:
             and last["account"] == "a"
             and last["pool_header"] == "configured"
             and last["private_header"] is None
+            and last["user_agent"] == "Relay integration/1.0"
+            and last["tenant_digest"] == hashlib.sha256(self.tenant.encode()).hexdigest()
         )
         row = self.record(cid)
         assert (row["member_id"], row["owner_id"], row["account_id"], row["status"], row["usage_source"]) == (
@@ -301,6 +327,70 @@ class RelayChecks:
             "all five HTTP endpoints, fragmented SSE tools, scoped continuation, global usage and native cache accounting"
         )
 
+    def privacy_and_catalog(self):
+        self.team.json("/api/auth/me", "PATCH", {"name": "Team contributor"})
+        row = self.record(self.sample_id)
+        assert row["member_name"] == row["owner_name"] == "Team contributor"
+        assert self.team.json("/api/usage?member_id=" + self.contributor["id"])["requests"] > 0
+        assert self.team.json("/api/auth/me")["email"] == self.contributor["email"]
+        before = self.ack()
+        nonce = uuid.uuid4().hex
+        replacement = "fixture-tenant-" + nonce
+        saved = self.web.json(
+            "/api/pools/" + self.pool, "PATCH", {"secret_headers": {"X-Tenant-Token": replacement}}
+        )
+        assert saved["config_version"] > before and replacement not in json.dumps(saved)
+        self.ack()
+        self.invoke("chat/completions", self.payload(), client=self.stack.second)
+        assert (
+            self.stack.mock.json("/control")["last"]["tenant_digest"]
+            == hashlib.sha256(replacement.encode()).hexdigest()
+        )
+        probe = {**self.payload("probe:tenant_error"), "metadata": {"user_id": nonce}}
+        failed_requests = set()
+        for path, body, status in (
+            ("chat/completions", probe, 400),
+            ("messages", {**probe, "stream": True, "max_tokens": 10}, 200),
+        ):
+            # Check status here so the generic HTTP failure reporter cannot print a reflected error code.
+            raw, headers, code = self.web.raw(
+                "/v1/" + path, "POST", body, self.headers(), expected=range(100, 600)
+            )
+            assert code == status and replacement.encode() not in raw and replacement not in str(headers)
+            if body["stream"]:
+                lines = raw.splitlines()
+                assert b"event: error" in lines
+                frames = [json.loads(line[6:]) for line in lines if line.startswith(b"data: ")]
+                assert frames and frames[-1]["type"] == "error" and frames[-1]["error"]["type"]
+            else:
+                assert json.loads(raw)["error"]["type"]
+            request_id = str(uuid.UUID(headers["X-Relay-Request-Id"]))
+            failed_requests.add(request_id)
+            row = self.record(request_id)
+            assert (
+                row["status"] == "upstream_error" and row["http_status"] == row["upstream_status"] == status
+            )
+            assert row["native"]["http_status"] == status and replacement not in json.dumps(row["native"])
+        self.web.json("/api/pools/" + self.pool, "PATCH", {"remove_secret_headers": ["x-tenant-token"]})
+        assert self.ack() > saved["config_version"]
+        self.invoke("chat/completions", self.payload())
+        assert self.stack.mock.json("/control")["last"]["tenant_digest"] is None
+        for topic in ("relay.config", "relay.runtime-events"):
+            events = self.stack.read_topic(topic)
+            records = json.dumps(events)
+            assert self.tenant not in records and replacement not in records
+            if topic == "relay.runtime-events":
+                recorded = {
+                    event.get("request_id") for event in events if event.get("kind") == "request_finished"
+                }
+                assert len(failed_requests) == 2 and failed_requests <= recorded
+        summary = next(m for m in self.team.json("/api/models")["items"] if m["id"] == self.model)
+        assert summary["published"] and summary["enabled_account_count"] == 1
+        assert summary["availability"] == "available"
+        passed(
+            "header rotation/deletion, upstream forwarding, Kafka privacy and renamed historical attribution"
+        )
+
     def open_hold(self, client):
         response = client.open(
             "/v1/chat/completions", "POST", self.payload("probe:hold", True), self.headers()
@@ -317,6 +407,11 @@ class RelayChecks:
             )
             assert (
                 self.record(rejected)["status"] == "rejected" and self.record(rejected)["account_id"] is None
+            )
+            assert self.stack.second.json("/v1/models", headers=self.headers())["data"]
+            wait(
+                "capacity visible in console model catalog",
+                lambda: self.team.json("/api/models")["items"][0]["availability"] == "at_capacity",
             )
             self.team.json("/api/accounts/" + self.account, "PATCH", {"max_concurrency": 2})
             self.ack()
@@ -342,6 +437,8 @@ class RelayChecks:
         assert self.stack.mock.json("/control")["last"]["account"] == "rotated"
         self.team.json("/api/accounts/" + self.account, "PATCH", {"enabled": False})
         self.ack()
+        assert self.stack.second.json("/v1/models", headers=self.headers())["data"]
+        assert self.team.json("/api/models")["items"][0]["availability"] == "no_accounts"
         self.invoke("chat/completions", self.payload(), client=self.stack.second, expected=(503,))
         self.team.json("/api/accounts/" + self.account, "PATCH", {"enabled": True})
         self.ack()
@@ -350,11 +447,50 @@ class RelayChecks:
         )
 
     def crash(self):
+        self.ack()
+
+        def second():
+            return next(
+                i for i in self.web.json("/api/config/status")["instances"] if i["instance_id"] == "gateway-2"
+            )
+
+        def first_online():
+            return any(
+                i["instance_id"] == "gateway-1" and i["online"]
+                for i in self.web.json("/api/config/status")["instances"]
+            )
+
+        previous = second()
+        wait(
+            "heartbeat advances without a config change",
+            lambda: second()["last_seen_at"] > previous["last_seen_at"],
+        )
+        # Replaying an already recorded request yields a consumed event ID without adding usage.
+        original = next(
+            e for e in self.stack.read_topic("relay.runtime-events") if e.get("request_id") == self.sample_id
+        )
+        marker = {**original, "event_id": str(uuid.uuid4())}
         self.stack.mock.json("/control/hold", "POST", {})
         held = self.open_hold(self.stack.second)
         ident = held.headers["X-Relay-Request-Id"]
         try:
-            self.stack.compose("kill", "-s", "SIGKILL", "gateway2")
+            self.stack.compose("pause", "kafka")
+            try:
+                self.stack.compose("kill", "-s", "SIGKILL", "gateway2")
+                # This last test observation is newer than any heartbeat produced by the killed process.
+                # Age it using the same database clock and threshold as the online projection.
+                observed = datetime.fromisoformat(self.stack.sql("SELECT clock_timestamp()"))
+                expiry = observed + timedelta(
+                    seconds=int(self.stack.env["RELAY_GATEWAY_OFFLINE_AFTER_SECONDS"])
+                )
+                wait(
+                    "broker outage exceeds the gateway presence window",
+                    lambda: datetime.fromisoformat(self.stack.sql("SELECT clock_timestamp()")) > expiry,
+                )
+                assert not second()["online"]
+            finally:
+                self.stack.compose("unpause", "kafka")
+            wait("live gateway heartbeats resume after Kafka unpauses", first_online)
 
             def recovered():
                 _, _, code = self.stack.gate.raw(
@@ -363,18 +499,82 @@ class RelayChecks:
                 return code == 200
 
             wait("orphaned Redis lease expires", recovered, 12)
+            stopped = second()
+            assert not stopped["online"] and datetime.fromisoformat(stopped["last_seen_at"]) < observed
+            delayed = {
+                "schema_version": 1,
+                "kind": "gateway_heartbeat",
+                "event_id": str(uuid.uuid4()),
+                "instance_id": "gateway-2",
+                "boot_id": previous["boot_id"],
+                "boot_started_at": previous["boot_started_at"],
+                "config_version": previous["config_version"],
+                "observed_at": observed.isoformat(),
+            }
+            reordered = {
+                **delayed,
+                "event_id": str(uuid.uuid4()),
+                "observed_at": previous["last_seen_at"],
+                "config_version": previous["config_version"] + 1,
+            }
+            # One producer and one key establish order within the partition. A committed marker means
+            # that Java has handled both preceding heartbeats, even when the second one is ignored.
+            self.stack.publish(
+                "relay.runtime-events", [("gateway-2", event) for event in (delayed, reordered, marker)]
+            )
+            self.wait_consumed(marker["event_id"])
+            offline = second()
+            assert not offline["online"] and offline["boot_id"] == previous["boot_id"]
+            assert datetime.fromisoformat(offline["last_seen_at"]) == observed
+            assert offline["config_version"] == delayed["config_version"]
         finally:
-            self.stack.compose("start", "gateway2")
+            # Resume this exact gateway regardless of the broker healthcheck's last
+            # cached result. Configuration and heartbeats below verify service recovery.
+            container = self.stack.compose(
+                "ps", "--all", "--quiet", "gateway2", capture_output=True, text=True
+            ).stdout.strip()
+            subprocess.run(["docker", "start", container], check=True, stdout=subprocess.DEVNULL)
             self.stack.second = Http(self.stack.url("gateway2", 8081))
             held.close()
             self.stack.mock.json("/control/release", "POST", {})
         row = self.record(ident)
+        self.ack()
+        new = second()
+        assert new["online"] and new["boot_id"] != previous["boot_id"]
+        obsolete = {
+            **delayed,
+            "kind": "config_ack",
+            "event_id": str(uuid.uuid4()),
+            "version": new["version"] + 50,
+            "status": "rejected",
+            "error": "old boot",
+            "observed_at": new["observed_at"],
+        }
+        assert new["version"] > 1
+        older_version = {
+            **obsolete,
+            "event_id": str(uuid.uuid4()),
+            "boot_id": new["boot_id"],
+            "boot_started_at": new["boot_started_at"],
+            "version": new["version"] - 1,
+        }
+        for ack in (obsolete, older_version):
+            self.stack.publish("relay.config-ack", [("gateway-2", ack)])
+            self.wait_consumed(ack["event_id"])
+            current = second()
+            assert (current["boot_id"], current["version"], current["status"]) == (
+                new["boot_id"],
+                new["version"],
+                "applied",
+            )
         assert (row["status"], row["error_class"], row["upstream_status"]) == (
             "interrupted",
             "gateway_restarted",
             None,
         )
-        passed("SIGKILL releases orphaned Redis quota on expiry and restores an interrupted record")
+        passed(
+            "SIGKILL lease recovery, interrupted record, Kafka heartbeat replay and boot-scoped ACK ordering"
+        )
 
     def outcomes(self):
         before = self.stack.mock.json("/control")["count"]
@@ -402,6 +602,7 @@ class RelayChecks:
         passed("native HTTP and in-stream errors, interrupted stream, request history and resource health")
 
     def transport(self):
+        self.team.json("/api/accounts/" + self.account, "PATCH", {"max_concurrency": 2})
         version = self.ack()
         events = self.stack.read_topic("relay.runtime-events")
         sample = next(e for e in events if e.get("request_id") == self.sample_id)
@@ -417,11 +618,7 @@ class RelayChecks:
         before = self.team.json("/api/usage")["requests"]
         duplicate = {**sample, "event_id": str(uuid.uuid4())}
         self.stack.publish("relay.runtime-events", [(self.sample_id, sample), (self.sample_id, duplicate)])
-        eid = duplicate["event_id"]
-        wait(
-            "consumption of second event ID",
-            lambda: self.stack.sql(f"SELECT count(*) FROM consumed_events WHERE event_id='{eid}'") == "1",
-        )
+        self.wait_consumed(duplicate["event_id"])
         assert self.team.json("/api/usage")["requests"] == before
         stale = {**snapshot, "event_id": str(uuid.uuid4()), "version": version - 1, "keys": []}
         latest = self.web.json("/api/config/status")["instances"]
@@ -446,6 +643,7 @@ class RelayChecks:
         )
         assert any(x.get("reason") == "invalid_event" for x in self.stack.read_topic("relay.dead-letter"))
         self.stack.compose("stop", "kafka")
+        reserved_ids = []
         try:
             pending = self.web.json("/api/config/republish", "POST", {})
             assert pending["version"] > pending["published_version"]
@@ -464,12 +662,48 @@ class RelayChecks:
             ).stdout.splitlines()
             assert "kafka" not in running
             _, after = self.invoke("chat/completions", self.payload(), client=self.stack.second)
+            self.stack.mock.json("/control/hold", "POST", {})
+            with self.open_hold(self.stack.gate) as held:
+                held_id = held.headers["X-Relay-Request-Id"]
+                for _ in range(16):
+                    before_count = self.stack.mock.json("/control")["count"]
+                    response, headers, code = self.stack.gate.raw(
+                        "/v1/chat/completions", "POST", self.payload(), self.headers(), expected=(200, 503)
+                    )
+                    if code == 503:
+                        assert json.loads(response)["error"]["type"] == "journal_full"
+                        assert self.stack.mock.json("/control")["count"] == before_count
+                        break
+                    reserved_ids.append(headers["X-Relay-Request-Id"])
+                else:
+                    raise AssertionError("journal did not limit new generations")
+                metrics = self.stack.gate.json("/readyz", expected=(503,))["journal"]
+                assert (
+                    metrics["state"] == "throttled"
+                    and metrics["pending_events"] > 0
+                    and metrics["inflight_requests"] == 1
+                )
+                assert (
+                    metrics["reserved_bytes"] > 0
+                    and metrics["disk_free_bytes"] > 0
+                    and metrics["oldest_pending_at"]
+                )
+                assert self.stack.gate.json("/v1/models", headers=self.headers())["data"]
+                self.stack.mock.json("/control/release", "POST", {})
+                assert b"[DONE]" in held.read()
+                reserved_ids.append(held_id)
         finally:
             self.stack.compose("start", "kafka")
         assert self.record(rid)["status"] == self.record(after)["status"] == "succeeded"
+        assert reserved_ids and all(self.record(ident)["status"] == "succeeded" for ident in reserved_ids)
+        wait(
+            "journal resumes admissions",
+            lambda: self.stack.gate.raw("/readyz", expected=(200, 503))[2] == 200,
+        )
+        assert self.stack.gate.json("/readyz")["journal"]["last_published_at"]
         assert self.ack() == pending["version"]
         passed(
-            "Kafka payload privacy, two idempotency keys, stale config, dead letter and recovery of both outboxes"
+            "Kafka outage and replay, bounded journal admission, reserved SSE completion and backlog recovery"
         )
 
     def withdrawal(self):
@@ -518,6 +752,7 @@ def main():
             checks.enrollment,
             checks.setup,
             checks.protocols,
+            checks.privacy_and_catalog,
             checks.leases,
             checks.crash,
             checks.outcomes,

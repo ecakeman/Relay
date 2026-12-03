@@ -2,10 +2,10 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import axios from 'axios'
 import { api, errorText } from './api'
-import type { ConfigStatus, Member } from './types'
+import type { ConfigStatus, SessionMember } from './types'
 
 export const useSession = defineStore('session', () => {
-  const member = ref<Member | null>(null)
+  const member = ref<SessionMember | null>(null)
   const starting = ref(true)
   const error = ref('')
   const admin = computed(() => member.value?.role === 'admin')
@@ -13,7 +13,7 @@ export const useSession = defineStore('session', () => {
     starting.value = true
     error.value = ''
     try {
-      member.value = await api.get<Member>('/auth/me')
+      member.value = await api.get<SessionMember>('/auth/me')
     } catch (cause) {
       member.value = null
       if (!axios.isAxiosError(cause) || cause.response?.status !== 401) error.value = errorText(cause)

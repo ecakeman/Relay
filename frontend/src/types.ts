@@ -9,13 +9,13 @@ export interface Named {
   name: string
 }
 export interface Member extends Named {
-  email: string
   role: 'admin' | 'member'
   enabled: boolean
   created_at: string
 }
+export interface SessionMember extends Member { email: string }
 export interface LoginInput { email: string; password: string }
-export interface RegistrationInput extends LoginInput { invite_code: string }
+export interface RegistrationInput extends LoginInput { invite_code: string; name?: string }
 export interface CreatedInvitation { id: string; code: string; created_at: string }
 export interface Key extends Named {
   prefix: string
@@ -41,6 +41,7 @@ export interface Configured extends Named {
 export interface Pool extends Configured {
   base_url: string
   headers: Record<string, string>
+  secret_header_names: string[]
   runtime: Runtime | null
 }
 export interface Account extends Configured {
@@ -49,7 +50,11 @@ export interface Account extends Configured {
   max_concurrency: number
   runtime: Runtime | null
 }
-export type Model = Configured
+export interface Model extends Configured {
+  published: boolean
+  enabled_account_count: number
+  availability: 'available' | 'no_accounts' | 'at_capacity' | 'unhealthy' | 'unknown'
+}
 export type Protocol = 'chat' | 'responses' | 'messages'
 export type Capability = 'stream' | 'tools' | 'stateful'
 export interface Mapping {
@@ -65,9 +70,13 @@ export interface Mapping {
 }
 export interface InstanceAck {
   instance_id: string
-  version: number
-  status: 'applied' | 'rejected'
-  observed_at: string
+  boot_id: string | null
+  online: boolean
+  last_seen_at: string | null
+  config_version: number | null
+  version: number | null
+  status: 'applied' | 'rejected' | null
+  observed_at: string | null
   error: string | null
 }
 export interface ConfigStatus {

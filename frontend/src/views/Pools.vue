@@ -1,54 +1,33 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
-import { ElDialog, ElMessage } from 'element-plus'
+import { ref } from 'vue'
+import { ElDialog } from 'element-plus'
 import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api } from '../api'
-import { confirmAction, useFormAction, usePage, usePolling } from '../data'
+import { confirmAction, usePage, usePolling } from '../data'
 import { useConfig, useSession } from '../stores'
 import type { Pool } from '../types'
 import ListState from '../components/ListState.vue'
 import Pager from '../components/Pager.vue'
 import ResourceState from '../components/ResourceState.vue'
 import AccountList from '../components/AccountList.vue'
+import PoolForm from '../components/PoolForm.vue'
 const session = useSession(),
   config = useConfig()
 const { data, error, loading, refresh, page, size } = usePage<Pool>('/pools')
 const expanded = ref<string | null>(null),
   editing = ref<Pool | null>(null),
   open = ref(false)
-const form = reactive({ name: '', base_url: '', headers: [] as Array<{ key: string; value: string }> })
-const { run, saving, error: saveError } = useFormAction()
 usePolling(() => void refresh(true))
 function edit(p?: Pool) {
   editing.value = p ?? null
-  saveError.value = ''
-  Object.assign(form, {
-    name: p?.name ?? '',
-    base_url: p?.base_url ?? '',
-    headers: Object.entries(p?.headers ?? {}).map(([key, value]) => ({ key, value })),
-  })
   open.value = true
 }
 async function changed() {
   await Promise.all([refresh(true), config.refresh()])
 }
-function save() {
-  void run(async () => {
-    const headers: Record<string, string> = {}
-    const names = new Set<string>()
-    for (const h of form.headers) {
-      const k = h.key.trim()
-      if (!k || names.has(k.toLowerCase())) throw new Error('请求头名称不能为空或重复。')
-      names.add(k.toLowerCase())
-      headers[k] = h.value
-    }
-    const body = { name: form.name, base_url: form.base_url, headers }
-    if (editing.value) await api.patch(`/pools/${editing.value.id}`, body)
-    else await api.post('/pools', { ...body, enabled: true })
-    open.value = false
-    ElMessage.success('站点配置已保存')
-    await changed()
-  })
+function saved() {
+  open.value = false
+  void changed()
 }
 function toggle(p: Pool) {
   void confirmAction(`${p.enabled ? '禁用' : '启用'}站点「${p.name}」？`, async () => {
@@ -143,40 +122,9 @@ function remove(p: Pool) {
   <ElDialog
     v-model="open"
     :title="editing ? '编辑站点' : '添加站点'"
-    width="min(520px, 92vw)"
+    width="min(580px, 94vw)"
     destroy-on-close
-    ><form class="form-grid" @submit.prevent="save">
-      <label>站点名称<input v-model.trim="form.name" required /></label
-      ><label
-        >上游 Base URL<input
-          v-model.trim="form.base_url"
-          required
-          type="url"
-          placeholder="https://provider.example/v1"
-      /></label>
-      <div class="section-head">
-        <b>固定请求头</b
-        ><button type="button" @click="form.headers.push({ key: '', value: '' })"><Plus />添加</button>
-      </div>
-      <div v-for="(h, index) in form.headers" :key="index" class="header-fields">
-        <input v-model="h.key" required aria-label="请求头名称" placeholder="名称" /><input
-          v-model="h.value"
-          aria-label="请求头值"
-          placeholder="值"
-        /><button
-          type="button"
-          class="icon"
-          aria-label="移除请求头"
-          @click="form.headers.splice(index, 1)"
-        >
-          <Trash2 />
-        </button>
-      </div>
-      <div v-if="saveError" class="field-error" role="alert">{{ saveError }}</div>
-      <div class="form-actions">
-        <button type="button" @click="open = false">取消</button
-        ><button class="primary" :disabled="saving">保存站点</button>
-      </div>
-    </form></ElDialog
   >
+    <PoolForm v-if="open" :pool="editing" @cancel="open = false" @saved="saved" />
+  </ElDialog>
 </template>

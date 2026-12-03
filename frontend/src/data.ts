@@ -36,8 +36,8 @@ export const number = (value: number | null | undefined) =>
   value == null ? '—' : value.toLocaleString('zh-CN')
 export const dateTime = (value?: string | null) =>
   value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
-// The platform groups samples older than five minutes under unknown in its summary.
-export const stale = (value: string) => Date.now() - Date.parse(value) > 5 * 60 * 1000
+// The platform still counts a sample at exactly five minutes of age.
+export const sampleStaleAt = (value: string) => Date.parse(value) + 5 * 60_000 + 1
 
 export function gatewaySync(instance: InstanceAck, resourceVersion: number, desiredVersion: number):
   'applied' | 'pending' | 'failed' | 'offline' {

@@ -1,8 +1,44 @@
-# Relay 定点修复验收报告
+# Relay 验收报告
 
-本轮以 2026-12-03 的本地单机环境验证 Go、Java、Vue 和 Kafka 三条业务 topic。整栈使用两个独立网关、PostgreSQL 16、Kafka 3.9.1、Redis 7.4.2、Nginx 和可控上游。测试管理员、邀请码、Relay Key、Pool Header 和上游凭证均为测试数据。
+整栈测试使用两个独立网关、PostgreSQL 16、Kafka 3.9.1、Redis 7.4.2、Nginx 和可控上游。管理员、邀请码、Relay Key、Pool Header 和上游凭证均为测试数据。
 
-## 实际结果
+## 代码质量改进
+
+本轮从 `165f5b997014ee12ef8fbf72ab5f28ac32a10fcb` 开始。基线网关仅在 Pool 配置了自定义敏感 Header 时清洗响应。测试通过真实 Gateway handler 复现了无此配置的 HTTP 400、401、500 及 SSE 错误回显。
+
+| 涉及文件 | 本轮改动与审查要点 |
+| --- | --- |
+| `gateway/server.go`、`gateway/native.go` | `forward` 负责单次派发，把构造上游请求、转发响应和记录终态交给 `buildUpstreamRequest`、`writeUpstreamResponse`、`finishUpstreamResponse`。成功的非流式正文保留原始字节。 |
+| `gateway/response_privacy.go`、`gateway/response_match.go`、`gateway/response_stream.go`，以及同目录的 `response_privacy_test.go`、`response_metadata_test.go` | 原单文件按 HTTP 错误正文与结构化清洗、跨读取分片的凭证匹配、SSE 帧转发拆分。回归用例检查客户端正文和事件元数据、上游状态、单次派发和请求记录。 |
+| `gateway/journal.go`、`journal_events.go`、`journal_requests.go`、`journal_outbox.go`、`journal_status.go`（均在 `gateway/` 下） | 原文件负责整个 Journal。现在入口负责打开 bbolt、恢复和配置持久化，其余四个文件分别管理事件结构、容量与终态事务、投递与确认、运行指标。对照基线，48 个非导入声明及函数体逐字相同。 |
+| `frontend/src/components/ResourceState.vue`、`frontend/src/data.ts`、`frontend/tests/console.spec.ts` | 原页面直接显示样本的 `status`。现在冷却到期后显示“冷却已结束，等待重新确认”，收到新健康样本后才显示“健康”。浏览器测试从截止前 1 毫秒推进到截止时刻和采样过期时刻，验证期间只请求一次列表。 |
+| `contracts/relay.md`、`docs/architecture.md`、`docs/verification.md` | 同步凭证保护范围，记录基线和本轮验收依据。 |
+
+修改前的条件是 `protected && stream`、`protected && httpFailure`，其中 `protected` 等于 `len(selected.pool.secretHeaders) != 0`。现在按响应自身的状态和类型选择转发路径。
+
+```go
+if stream {
+    _ = http.NewResponseController(w).Flush()
+    return copyProtectedStream(w, resp.Body, o, httpFailure)
+}
+if httpFailure {
+    return copyProtectedHTTPError(w, resp.Body, o)
+}
+return copySuccessfulBody(w, resp.Body, o)
+```
+
+对成功数据和错误数据使用相同的合成凭证，分别验证正常输出逐字节一致和错误中的凭证不可见。普通 SSE 帧里的文本可能恰好等于凭证，错误标记也可能出现在帧尾。网关沿用 16 MiB 观测窗口，超出窗口仍无法判定的帧会遮盖命中值。这种情况下，超大成功帧中恰与凭证相同的内容也可能被遮盖。
+
+### 本轮本地验收
+
+| 范围 | 实际结果 |
+| --- | --- |
+| Go | Go 1.25.0，`go test -race -count=1 -v ./...` 通过 32 个顶层用例和 35 个子用例，耗时 34.934 秒。`go vet ./...` 零诊断。新增回归覆盖无自定义头、UTF-8 和 JSON 转义逐字节输入、前置 SSE 元数据、晚到错误缺最后空行，以及超过 16 MiB 后才声明错误。 |
+| Java | `mvn test` 通过 8 项单元测试。`python3 -u testing/platform_tests.py` 启动独立 PostgreSQL 和 Kafka 后运行全部 32 项，零失败、零跳过。 |
+| 前端 | `npm ci`、`npm run build` 和 `npm test` 成功。13 项 Playwright 用例全部通过。Vite 仍提示 `Dashboard` 构建产物超过默认 500 kB 提示线。 |
+| 双网关整栈 | `python3 -u testing/e2e.py --browser` 从本轮源码构建，9 组场景全部通过，覆盖 SSE 租约、错误分类、Kafka 中断与恢复。Chromium 通过真实管理端验证了邀请注册、敏感头更新、六个页面及移动布局。 |
+
+## 基线本地验收 `165f5b9`
 
 | 范围 | 执行及观测 |
 | --- | --- |
@@ -46,11 +82,13 @@ python3 -u testing/platform_tests.py
 python3 -u testing/e2e.py --browser
 ```
 
-GitHub Actions 对 `push`、`pull_request` 和手动触发运行四个独立 Ubuntu job。Go 按 `go.mod` 安装工具链，自动启动临时 Redis。Java 先在 JDK 21 运行单测，再运行真实组件驱动。前端安装依赖及 Chromium，执行类型检查、构建和浏览器测试。整栈 job 启动双网关并从浏览器复核。Compose 名称、端口、数据卷和凭证独立，默认整栈构建使用本次测试专属应用镜像。所有驱动结束时清理测试资源。`--no-build` 可显式使用本地已有镜像。`actionlint` 1.7.7 检查通过，零诊断。Java 的纯单测入口另在无网络的 JDK 21 容器验证，8 项通过、24 项真实组件用例按开关跳过。本报告记录本地执行结果，GitHub 托管运行尚无记录。[CI 工作流](../.github/workflows/ci.yml)
+GitHub Actions 对 `push`、`pull_request` 和手动触发运行四个独立 Ubuntu job。Go 按 `go.mod` 安装工具链，自动启动临时 Redis。Java 先在 JDK 21 运行单测，再运行真实组件驱动。前端安装依赖及 Chromium，执行类型检查、构建和浏览器测试。整栈 job 启动双网关并从浏览器复核。Compose 名称、端口、数据卷和凭证独立，默认整栈构建使用本次测试专属应用镜像。所有驱动结束时清理测试资源。`--no-build` 可显式使用本地已有镜像。基线的本地 `actionlint` 1.7.7 检查通过，零诊断。[CI 工作流](../.github/workflows/ci.yml)
+
+GitHub 托管记录显示，`main` 提交 `165f5b997014ee12ef8fbf72ab5f28ac32a10fcb` 的 `gateway`、`platform`、`frontend` 和 `integration` 四项于 2026-12-03 全部成功。每次推送的验证结果按该次提交号查询。[基线运行 47125452327](https://github.com/ecakeman/Relay/actions/runs/47125452327) · [main 的 CI 运行记录](https://github.com/ecakeman/Relay/actions/workflows/ci.yml?query=branch%3Amain)
 
 另用本机没有缓存的 `redis:7.4.2-bookworm` 镜像执行了 Go 租约测试。Docker 首次拉取并启动实例，测试取得容器 ID、连接随机端口并通过了续租与释放检查。结束时临时容器和本次下载的镜像标签均已清理。
 
-## 修改文件清单
+## 基线修改文件清单
 
 下表文件名相对于左栏目录。
 

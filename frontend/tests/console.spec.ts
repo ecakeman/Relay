@@ -31,6 +31,7 @@ test('pool hierarchy, account edit, sampled and independently acknowledged state
   await expect(page.getByText('健康', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '北岸站', exact: true }).click()
   await expect(page.getByRole('heading', { name: '北岸站 的账号' })).toBeVisible()
+  await expect(page.getByText('冷却中', { exact: true })).toHaveClass(/muted/)
   await expect(page.getByText('采样已过期', { exact: false })).toBeVisible()
   expect(api.calls.find((c) => c.path === '/accounts')?.query.get('pool_id')).toBe('pool-1')
   await page.getByRole('button', { name: '编辑账号 小林的账号' }).click()
@@ -45,6 +46,43 @@ test('pool hierarchy, account edit, sampled and independently acknowledged state
     name: '小林的账号',
     max_concurrency: 6,
   })
+})
+
+test('cooldown ends at its deadline and waits for a new healthy sample', async ({ page, api }) => {
+  const start = Date.parse('2026-12-03T12:00:00Z')
+  await page.clock.install({ time: new Date(start - 60_000) })
+  await page.clock.pauseAt(new Date(start))
+  const sample = {
+    ...api.pools[0].runtime!,
+    status: 'cooldown' as const,
+    cooldown_until: new Date(start + 1500).toISOString(),
+    observed_at: new Date(start - 297_000).toISOString(),
+  }
+  api.pools[0].runtime = sample
+  await page.goto('/pools')
+  const row = page.getByRole('row').filter({ has: page.getByRole('button', { name: '北岸站', exact: true }) })
+  const status = row.getByRole('cell').nth(2)
+  const badge = status.locator('.badge')
+  await expect(badge).toHaveText('冷却中')
+  await page.clock.runFor(1499)
+  await expect(badge).toHaveText('冷却中')
+  await page.clock.runFor(1)
+  await expect(badge).toHaveText('冷却已结束，等待重新确认')
+  await expect(badge).toHaveClass(/warn/)
+
+  await page.clock.runFor(1500)
+  await expect(status).not.toContainText('采样已过期')
+  await page.clock.runFor(1)
+  await expect(status).toContainText('采样已过期')
+  await expect(badge).toHaveText('冷却已结束，等待重新确认')
+  await expect(badge).toHaveClass(/muted/)
+  expect(api.calls.filter(call => call.path === '/pools')).toHaveLength(1)
+
+  api.pools[0].runtime = { ...sample, status: 'healthy', observed_at: new Date(start + 3001).toISOString() }
+  await page.getByRole('button', { name: '刷新资源池' }).click()
+  await expect(badge).toHaveText('健康')
+  await expect(badge).toHaveClass(/good/)
+  await expect(status).not.toContainText('采样已过期')
 })
 
 test('usage filters, server paging, native detail, unknown output and empty results', async ({

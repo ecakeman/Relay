@@ -265,19 +265,59 @@ func (g *gateway) serveModel(w http.ResponseWriter, r *http.Request, op operatio
 }
 
 func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *http.Request, op operation, in modelInput, selected route, rec *requestRecord) {
+	req, err := buildUpstreamRequest(ctx, incoming, op, in, selected)
+	if err != nil {
+		code, reason := http.StatusServiceUnavailable, "invalid_pool"
+		if errors.Is(err, errUpstreamBody) {
+			code, reason = http.StatusBadRequest, "invalid_request"
+		}
+		rec.complete("rejected", reason, code)
+		localError(w, op.protocol, code, reason)
+		return
+	}
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		status, class, code := "interrupted", "upstream_transport", 502
+		if incoming.Context().Err() != nil {
+			status, class, code = "cancelled", "client_cancelled", 499
+		} else if errors.Is(context.Cause(ctx), errLeaseLost) {
+			class, code = "lease_lost", 503
+		} else {
+			g.markHealth(ctx, selected, "pool", "degraded", 15*time.Second)
+		}
+		rec.complete(status, class, code)
+		localError(w, op.protocol, code, class)
+		return
+	}
+	defer resp.Body.Close()
+
+	o := nativeObserver{
+		protocol:    op.protocol,
+		operation:   op.name,
+		native:      &rec.Native,
+		credentials: responseCredentials(incoming.Header, selected),
+		bind: func(id string) {
+			if err := g.coord.bindResponse(ctx, rec.MemberID, id, selected.scope); err != nil {
+				slog.Warn("could not bind upstream response", "request_id", rec.RequestID)
+			}
+		},
+	}
+	err = writeUpstreamResponse(w, resp, &o)
+	g.finishUpstreamResponse(ctx, incoming, selected, resp, rec, &o, err)
+}
+
+var errUpstreamBody = errors.New("cannot encode model request")
+
+func buildUpstreamRequest(ctx context.Context, incoming *http.Request, op operation, in modelInput, selected route) (*http.Request, error) {
 	modelName, _ := json.Marshal(selected.mapping.Upstream)
 	in.body["model"] = modelName
 	body, err := json.Marshal(in.body)
 	if err != nil {
-		rec.complete("rejected", "invalid_request", 400)
-		localError(w, op.protocol, 400, rec.ErrorClass)
-		return
+		return nil, errUpstreamBody
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(selected.pool.BaseURL, "/")+op.suffix, bytes.NewReader(body))
 	if err != nil {
-		rec.complete("rejected", "invalid_pool", 503)
-		localError(w, op.protocol, 503, rec.ErrorClass)
-		return
+		return nil, err
 	}
 	req.GetBody = nil // A generation POST is dispatched once, including when a pooled connection dies.
 	req.Header.Set("Content-Type", "application/json")
@@ -316,38 +356,30 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 	} else {
 		req.Header.Set("Authorization", "Bearer "+selected.secret)
 	}
-	resp, err := g.httpClient.Do(req)
-	if err != nil {
-		status, class, code := "interrupted", "upstream_transport", 502
-		if incoming.Context().Err() != nil {
-			status, class, code = "cancelled", "client_cancelled", 499
-		} else if errors.Is(context.Cause(ctx), errLeaseLost) {
-			class, code = "lease_lost", 503
-		} else {
-			g.markHealth(ctx, selected, "pool", "degraded", 15*time.Second)
-		}
-		rec.complete(status, class, code)
-		localError(w, op.protocol, code, class)
-		return
-	}
-	defer resp.Body.Close()
-	rec.Native.HTTPStatus = resp.StatusCode
-	_, bearer, _ := strings.Cut(incoming.Header.Get("Authorization"), " ")
-	credentials := []string{selected.secret, bearer, incoming.Header.Get("X-Api-Key")}
+	return req, nil
+}
+
+func responseCredentials(headers http.Header, selected route) []string {
+	_, bearer, _ := strings.Cut(headers.Get("Authorization"), " ")
+	credentials := []string{selected.secret, bearer, headers.Get("X-Api-Key")}
 	for _, value := range selected.pool.secretHeaders {
 		credentials = append(credentials, value)
-		if scheme, token, ok := strings.Cut(value, " "); ok && (strings.EqualFold(scheme, "Bearer") || strings.EqualFold(scheme, "Basic")) {
+		wireValue := strings.TrimSpace(value) // net/http trims surrounding whitespace on the wire.
+		if wireValue != value {
+			credentials = append(credentials, wireValue)
+		}
+		if scheme, token, ok := strings.Cut(wireValue, " "); ok && (strings.EqualFold(scheme, "Bearer") || strings.EqualFold(scheme, "Basic")) {
 			credentials = append(credentials, strings.TrimSpace(token))
 		}
 	}
-	o := nativeObserver{protocol: op.protocol, operation: op.name, native: &rec.Native, credentials: credentials, bind: func(id string) {
-		if err := g.coord.bindResponse(ctx, rec.MemberID, id, selected.scope); err != nil {
-			slog.Warn("could not bind upstream response", "request_id", rec.RequestID)
-		}
-	}}
+	return credentials
+}
+
+func writeUpstreamResponse(w http.ResponseWriter, resp *http.Response, o *nativeObserver) error {
+	o.native.HTTPStatus = resp.StatusCode
 	for _, h := range []string{"X-Request-Id", "Request-Id"} {
 		if rid := o.token(resp.Header.Get(h)); rid != "" {
-			rec.Native.RequestID = rid
+			o.native.RequestID = rid
 			break
 		}
 	}
@@ -361,21 +393,20 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 		w.Header().Set("X-Accel-Buffering", "no")
 	}
 	w.WriteHeader(resp.StatusCode)
+	httpFailure := resp.StatusCode < 200 || resp.StatusCode >= 300
 	if stream {
 		_ = http.NewResponseController(w).Flush()
+		return copyProtectedStream(w, resp.Body, o, httpFailure)
 	}
-	protected := len(selected.pool.secretHeaders) != 0
-	httpFailure := resp.StatusCode < 200 || resp.StatusCode >= 300
-	switch {
-	case protected && stream:
-		err = copyProtectedStream(w, resp.Body, &o, httpFailure)
-	case protected && httpFailure:
-		err = copyProtectedHTTPError(w, resp.Body, &o)
-	default:
-		err = copyNative(w, resp.Body, stream, &o)
+	if httpFailure {
+		return copyProtectedHTTPError(w, resp.Body, o)
 	}
+	return copySuccessfulBody(w, resp.Body, o)
+}
+
+func (g *gateway) finishUpstreamResponse(ctx context.Context, incoming *http.Request, selected route, resp *http.Response, rec *requestRecord, o *nativeObserver, copyErr error) {
 	switch {
-	case httpFailure:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		rec.complete("upstream_error", "upstream_http", resp.StatusCode)
 	case o.failed:
 		rec.complete("upstream_error", "upstream_protocol_error", resp.StatusCode)
@@ -383,7 +414,7 @@ func (g *gateway) forward(ctx context.Context, w http.ResponseWriter, incoming *
 		rec.complete("cancelled", "client_cancelled", resp.StatusCode)
 	case errors.Is(context.Cause(ctx), errLeaseLost):
 		rec.complete("interrupted", "lease_lost", resp.StatusCode)
-	case err != nil || !o.terminal:
+	case copyErr != nil || !o.terminal:
 		rec.complete("interrupted", "upstream_interrupted", resp.StatusCode)
 	case o.incomplete:
 		rec.complete("interrupted", "upstream_incomplete", resp.StatusCode)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { dateTime, gatewaySync, runtimeLabels, stale } from '../data'
+import { computed, ref, watchEffect } from 'vue'
+import { dateTime, gatewaySync, runtimeLabels, sampleStaleAt } from '../data'
 import { useConfig } from '../stores'
 import type { Runtime } from '../types'
 const props = defineProps<{
@@ -10,6 +10,31 @@ const props = defineProps<{
   version?: number
 }>()
 const config = useConfig()
+const sampleExpired = ref(false)
+const cooldownEnded = ref(false)
+
+watchEffect((onCleanup) => {
+  const sample = props.runtime
+  if (!sample) return
+  const staleAt = sampleStaleAt(sample.observed_at)
+  const cooldownAt = sample.status === 'cooldown' && sample.cooldown_until ? Date.parse(sample.cooldown_until) : NaN
+  let timer: number | undefined
+
+  function update() {
+    const now = Date.now()
+    sampleExpired.value = now >= staleAt
+    cooldownEnded.value = now >= cooldownAt
+    const deadlines = [staleAt, cooldownAt].filter(time => time > now)
+    if (deadlines.length) {
+      // Browsers accept at most a signed 32-bit timeout, even for a distant cooldown.
+      timer = window.setTimeout(update, Math.min(Math.min(...deadlines) - now, 2_147_483_647))
+    }
+  }
+
+  update()
+  onCleanup(() => window.clearTimeout(timer))
+})
+
 const sync = computed(() => {
   const v = props.version
   const s = config.status
@@ -31,16 +56,16 @@ const sync = computed(() => {
     <span
       class="badge"
       :class="
-        !runtime || runtime.status === 'unknown' || stale(runtime.observed_at)
+        !runtime || runtime.status === 'unknown' || sampleExpired
           ? 'muted'
           : runtime.status === 'healthy'
             ? 'good'
             : 'warn'
       "
-      >{{ runtime ? runtimeLabels[runtime.status] : '未知' }}</span
+      >{{ !runtime ? '未知' : cooldownEnded ? '冷却已结束，等待重新确认' : runtimeLabels[runtime.status] }}</span
     >
     <small v-if="runtime" class="under"
-      >{{ stale(runtime.observed_at) ? '采样已过期 · ' : '' }}{{ dateTime(runtime.observed_at) }}</small
+      >{{ sampleExpired ? '采样已过期 · ' : '' }}{{ dateTime(runtime.observed_at) }}</small
     >
   </template>
   <template v-else

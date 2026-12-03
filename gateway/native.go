@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -376,9 +375,8 @@ func (o *nativeObserver) processLine(line []byte) {
 	}
 }
 
-// Copy first bytes promptly, including SSE comments and incremental tool calls.
-// A large upstream body is still forwarded even when evidence capture is capped.
-func copyNative(w http.ResponseWriter, body io.Reader, stream bool, o *nativeObserver) error {
+// Forward successful non-streaming bodies verbatim, even beyond the evidence budget.
+func copySuccessfulBody(w io.Writer, body io.Reader, o *nativeObserver) error {
 	buf := make([]byte, 32<<10)
 	var evidence bytes.Buffer
 	oversized := false
@@ -386,9 +384,7 @@ func copyNative(w http.ResponseWriter, body io.Reader, stream bool, o *nativeObs
 		n, err := body.Read(buf)
 		if n > 0 {
 			p := buf[:n]
-			if stream {
-				o.feed(p)
-			} else if !oversized {
+			if !oversized {
 				if evidence.Len()+n > evidenceLimit {
 					oversized = true
 					evidence.Reset()
@@ -399,17 +395,9 @@ func copyNative(w http.ResponseWriter, body io.Reader, stream bool, o *nativeObs
 			if _, e := w.Write(p); e != nil {
 				return e
 			}
-			if stream {
-				if e := http.NewResponseController(w).Flush(); e != nil {
-					return e
-				}
-				if o.terminal {
-					return nil
-				}
-			}
 		}
 		if err != nil {
-			if !stream && !oversized {
+			if !oversized {
 				o.observe(evidence.Bytes(), "", false)
 			}
 			if err == io.EOF {

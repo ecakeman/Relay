@@ -40,7 +40,9 @@ Model 含 `id,name,enabled,created_at,config_version,published,enabled_account_c
 
 目录按名称排序，每个启用模型至少有一条启用映射指向启用 Pool 才会出现。账号数量、冷却、并发或站点故障均不改变目录。实际生成无可用账号时返回 503。上游 `User-Agent` 取自客户端提供的值，缺省时网关省略此头。网关先应用普通站点头，再应用客户端白名单协议头和站点敏感头，最后由 Account 注入认证；Pool 禁止设置受保护头。
 
-配置了敏感头的 Pool 保留上游 HTTP 状态和 SSE 错误终态，并过滤错误中回显的凭证。非成功 HTTP 错误正文超过 256 KiB 或读取失败时，网关返回协议对应的通用错误正文。SSE 显式错误事件的 `data` 可为纯文本或多行 JSON，超过 256 KiB 时返回通用错误数据。正常增量按块转发；若帧中出现与凭证相同的文本，网关最多暂存命中后的 256 KiB 来判断是否为错误，超限时会遮盖匹配值。Kafka 和请求详情只保留受限的原生诊断字段。
+所有 Pool 的非 2xx HTTP 正文和 SSE 显式错误都受凭证保护，包括 HTTP 200 中的 `event: error`、`event: response.failed` 和原生协议识别的数据错误。受保护的值包括 Account API Key、调用方 Bearer 和 `X-Api-Key`、Pool 自定义敏感头及其中的 Bearer 或 Basic 凭证。网关保留上游 HTTP 状态。非流式错误正文超过 256 KiB 或读失败时返回协议对应的通用错误。先声明错误的 SSE 事件可包含纯文本或多行 JSON，其数据超过 256 KiB 或读取不完整时使用对应的通用错误帧。帧尾才声明错误时，前面的 `data`、`id` 和注释同样检查回显。Kafka 和请求详情只保留受限的原生诊断字段。
+
+成功的非流式响应逐字节转发。普通 SSE 文本和工具参数可以包含恰与凭证相同的内容。出现匹配时，网关在既有 16 MiB 观测窗口内等待本帧分类，再决定是否原样发送。超过窗口仍无法分类时会遮盖命中值。未命中凭证的大帧仍可逐块转发。
 
 Go 的 `GET /readyz` 返回 `{status,version,instance_id,boot_id,journal}`。`journal.state` 为 `normal/warning/throttled`。`pending_events,pending_bytes,inflight_requests,reserved_bytes,db_bytes,disk_free_bytes,last_published_at,oldest_pending_at` 可用于观察积压，`terminal_retries_pending,write_failures,last_write_failure_at,admissions_refused,observations_skipped` 可定位存储故障或背压。限流、无快照或 Redis 离线时返回 503。容量不足的生成及计数在派发前返回 HTTP 503，`error.type=journal_full`，已取得预留的终态记录仍可入队。
 

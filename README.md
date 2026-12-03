@@ -6,7 +6,7 @@ Relay 是面向个人开发者的 AI API 与虚拟 Credits 计费平台。开发
 
 ## 本地启动
 
-需要 Docker Engine 或 Docker Desktop、Docker Compose v2 和 Python 3。以下命令在含 `compose.yaml` 的目录运行，Windows 可在项目所在的 WSL 终端执行。首次构建需要联网下载镜像和依赖。
+需要 Docker Engine 或 Docker Desktop、支持 `docker compose up --wait` 的 Docker Compose v2、Python 3。Go race 集成测试和 Java Testcontainers 测试也需要测试进程能访问 Docker Engine。以下命令在含 `compose.yaml` 的目录运行，Windows 可在项目所在的 WSL 终端执行。首次构建需要联网下载镜像和依赖。
 
 ```bash
 python3 scripts/init_env.py
@@ -53,11 +53,11 @@ docker compose down                   # 移除该部署的容器，保留命名�
 
 | 部件 | 实现与职责 |
 | --- | --- |
-| `gateway/` | Go，选择性使用 Bifrost Core `v1.17.0` 的协议转换与 SSE 解析。网关本地验证密钥哈希，按别名选择有序渠道，控制超时、取消、回退和每 Key 速率。bbolt 保存归属明确的原始请求和上游尝试，按完成顺序提供稳定游标。 |
+| `gateway/` | Go，选择性使用 Bifrost Core `v1.17.0` 的协议转换与 SSE 解析。网关本地验证密钥哈希，按别名选择有序渠道，控制超时、取消、回退和每 Key 速率。仅能证明请求尚未派发的 DNS、拨号或 TLS 建连失败允许切换，任何上游 HTTP 响应均保留原状态与计量证据并停止回退。bbolt 保存归属明确的原始请求和上游尝试，按完成顺序提供稳定游标。 |
 | `platform/` | Java 21、Spring Boot 3 MVC、Security、MyBatis-Plus、JdbcTemplate、Flyway。模块化单体管理用户、Key、目录、历史价格、虚拟账户、结算、统计与审计。PostgreSQL 保存业务事实，通过 [gRPC 契约](proto/relay/gateway/v1/gateway.proto) 同步网关及增量采集。 |
 | `frontend/` | Vue 3、TypeScript、Element Plus 和 Nginx。个人与管理员共用控制台，服务端执行授权与计算。 |
 | 共享限流 | Go 在派发前用 Redis 与 Lua 按 Key ID 和分钟计数。超限返回 429。Redis 不可用返回 503，同时保留派发前拒绝证据。 |
-| 消息链路 | Java 将用量事实、Outbox 和游标同事务提交。发布器在数据库事务外等待 RabbitMQ 确认。计费、统计接收各自队列的消息，先提交账务或统计事务，再确认投递。 |
+| 消息链路 | Java 将用量事实、Outbox 和游标同事务提交。应用初始化时声明 RabbitMQ 拓扑并检查两条业务绑定，发布器在数据库事务外等待 RabbitMQ 确认。计费、统计接收各自队列的消息，先提交账务或统计事务，再确认投递。源队列限 10,000 条或 64 MiB，DLQ 限 1,000 条或 16 MiB，满时拒收发布以支持至少一次死信转发。 |
 
 每笔调用按**开始时刻**的历史销售价计算，完整实报用量按分项合计后舍入到六位小数。消费、账户余额和快照在同一事务中更新。已发生的消费可使虚拟余额为负。明确的实报零或有证据的派发前拒绝记为零消费。已尝试上游但计量缺失、估算或不完整时保留待核对状态。多次回退和消息重放都以同一逻辑请求 ID 核账。账户使用虚拟 Credits，由管理员手动调整。
 
@@ -79,11 +79,13 @@ GATEWAY_ROUTES='{"relay-chat":[{"provider":"openai","model":"my-upstream-model"}
 
 | 验收 | 运行方式 |
 | --- | --- |
-| Go 网关、双协议、取消、超时、并发、持久化与崩溃恢复 | 在 `gateway/` 使用 Go 1.27.4，运行 `go test -race -count=1 ./...` 和 `go vet ./...`。 |
+| Go 网关、双协议、取消、超时、并发、持久化与崩溃恢复 | 在 `gateway/` 使用 Go 1.27.4，且测试进程能访问 Docker Engine（限流集成测试通过 Testcontainers 启动 Redis），运行 `go test -race -count=1 ./...` 和 `go vet ./...`。 |
 | Java 业务与真实中间件 | 在 `platform/` 使用 Java 21、Maven 3.9 和可用的 Docker，运行 `mvn test`。跨语言用例还需 Go 1.27.4 在 `PATH`，或设置 `RELAY_TEST_GO` 为其绝对路径。Testcontainers 启动独立的 PostgreSQL、RabbitMQ 与契约测试所需依赖。 |
 | HTTP 端到端 | 启动默认 Compose 后，在根目录运行 `python3 -B scripts/e2e.py`。生成独立测试用户，核对用量、流水、账单、数据隔离和重放。 |
 | 故障演练 | 在本机测试部署运行 `python3 -B scripts/e2e.py --recovery`。该命令还会依次短暂停止、恢复 `platform`、`gateway`、`redis` 和 `rabbitmq`，核验补采、离线密钥变更、503 零扣费、积压恢复与一次入账。 |
 | 控制台 | 在 `frontend/` 使用 Node.js 22，执行 `npm ci`、`npm run build`。部署启动后执行 `npx playwright install chromium` 和 `npm run test:ui`。可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指向已有 Chromium。 |
+
+GitHub Actions 的最小 CI 在每次 push 和 pull request 上分别执行 Go race/vet、Java 测试和前端构建，不发布镜像或部署服务。
 
 部署配置由 [Compose](compose.yaml) 与 [环境变量样例](.env.example) 定义。数据库迁移在 [Flyway 目录](platform/src/main/resources/db/migration/)。Bifrost 的原始许可和第三方声明位于 [网关分发目录](gateway/third_party/bifrost/)。
 

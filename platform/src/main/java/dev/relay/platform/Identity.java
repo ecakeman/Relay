@@ -93,35 +93,39 @@ class Identity implements ApplicationRunner {
 
     @Transactional
     public Login register(JsonNode body) {
-        String hash = credentials.password(Fields.text(body, "password", 256));
-        String email = Fields.email(body), name = Fields.name(body);
-        var secret = credentials.seal(Fields.text(body, "credential", 8192));
-        UUID pool = Fields.id(body, "pool_id"), member = UUID.randomUUID();
+        String email = Fields.email(body);
+        String password = Fields.text(body, "password", 256);
+        String code = Fields.text(body, "invite_code", 128).strip();
+        var invitations = rows.db.query(
+                "SELECT id FROM invitations WHERE code_hash=? AND used_by IS NULL FOR UPDATE",
+                (rs, n) -> rs.getObject(1, UUID.class), Credentials.hash(code));
+        if (invitations.isEmpty()) throw new ApiFault(
+                org.springframework.http.HttpStatus.BAD_REQUEST, "invalid_invite", "Invitation code is invalid or already used");
+
+        String hash = credentials.password(password);
+        UUID member = UUID.randomUUID();
         long version = config.nextVersion();
-        if (!Boolean.TRUE.equals(
-                rows.db.queryForObject(
-                        "SELECT EXISTS(SELECT 1 FROM pools WHERE id=? AND enabled AND NOT deleted)",
-                        Boolean.class,
-                        pool))) throw ApiFault.invalid("Select an enabled pool");
         rows.db.update(
                 "INSERT INTO members(id,name,email,password_hash,role) VALUES(?,?,?,?, 'member')",
                 member,
-                name,
+                email,
                 email,
                 hash);
         rows.db.update(
-                "INSERT INTO"
-                    + " accounts(id,pool_id,owner_id,name,secret_enc,credential_fingerprint,max_concurrency,config_version)"
-                    + " VALUES(?,?,?,?,?,?,?,?)",
-                UUID.randomUUID(),
-                pool,
-                member,
-                Fields.text(body, "account_name", 120).strip(),
-                secret.ciphertext(),secret.fingerprint(),
-                Fields.capacity(body, 5),
-                version);
+                "UPDATE invitations SET used_by=?,used_at=clock_timestamp() WHERE id=?",
+                member, invitations.getFirst());
         config.snapshot(version, "member", member, "create");
         return session(member);
+    }
+
+    @Transactional
+    public ObjectNode invite(Actor actor) {
+        actor.admin();
+        UUID id = UUID.randomUUID();
+        String code = credentials.token("inv_");
+        rows.db.update("INSERT INTO invitations(id,code_hash,created_by) VALUES(?,?,?)",
+                id, Credentials.hash(code), actor.id());
+        return rows.one("SELECT id,created_at FROM invitations WHERE id=?", id).put("code", code);
     }
 
     private Login session(UUID member) {

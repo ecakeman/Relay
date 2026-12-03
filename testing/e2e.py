@@ -6,6 +6,8 @@ import os
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 from harness import ROOT, Http, Stack, wait
 
@@ -18,8 +20,6 @@ class RelayChecks:
     def __init__(self, stack):
         self.stack = stack
         self.web = stack.web
-        self.team = Http(self.web.base)
-        self.member = Http(self.web.base)
         self.config = self.stack.config
 
     def ack(self):
@@ -39,13 +39,71 @@ class RelayChecks:
 
         return wait("matching ACKs from two independent gateways", current)
 
-    def setup(self):
+    def enrollment(self):
         self.admin = self.web.json(
             "/api/auth/login",
             "POST",
             {"email": self.config["BOOTSTRAP_EMAIL"], "password": self.config["BOOTSTRAP_PASSWORD"]},
         )
-        self.team.raw("/api/usage", expected=(401,))
+        guest = Http(self.web.base)
+        guest.raw("/api/usage", expected=(401,))
+        guest.raw("/api/invitations", "POST", {}, expected=(401,))
+        password = uuid.uuid4().hex
+        identity = {"email": "guest@example.test", "password": password}
+        for fields in ({}, {"invite_code": ""}, {"invite_code": uuid.uuid4().hex}):
+            guest.raw("/api/auth/register", "POST", {**identity, **fields}, expected=(400,))
+        guest.raw("/api/auth/me", expected=(401,))
+        assert self.web.json("/api/members")["total"] == 1
+
+        invite = self.web.json("/api/invitations", "POST", {}, expected=(201,))
+        assert set(invite) == {"id", "code", "created_at"} and invite["code"] and invite["created_at"]
+        uuid.UUID(invite["id"])
+        code = invite["code"]
+        guest.raw(
+            "/api/auth/register",
+            "POST",
+            {**identity, "email": self.admin["email"], "invite_code": code},
+            expected=(409,),
+        )
+        barrier = Barrier(2)
+
+        def register(email):
+            client = Http(self.web.base)
+            barrier.wait(timeout=10)
+            data, _, status = client.raw(
+                "/api/auth/register",
+                "POST",
+                {"email": email, "password": password, "invite_code": code},
+                expected=(200, 400),
+            )
+            return status, client, email, json.loads(data)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            registrations = list(workers.map(register, ("first@example.test", "second@example.test")))
+        winner, loser = sorted(registrations, key=lambda result: result[0])
+        assert (winner[0], loser[0]) == (200, 400) and loser[3]["error"]["code"] == "invalid_invite"
+        _, self.team, email, self.contributor = winner
+        _, declined, declined_email, _ = loser
+        declined.raw("/api/auth/me", expected=(401,))
+        declined.raw(
+            "/api/auth/login", "POST", {"email": declined_email, "password": password}, expected=(401,)
+        )
+        replay = guest.json("/api/auth/register", "POST", {**identity, "invite_code": code}, expected=(400,))
+        assert replay["error"]["code"] == "invalid_invite"
+        assert self.web.json("/api/members")["total"] == 2
+        assert self.contributor["role"] == "member" and self.contributor["email"] == email
+        assert self.team.json("/api/auth/me")["id"] == self.contributor["id"]
+        self.team.raw("/api/auth/logout", "POST", expected=(204,))
+        self.team.raw("/api/auth/me", expected=(401,))
+        member = self.team.json("/api/auth/login", "POST", {"email": email, "password": password})
+        assert member["id"] == self.contributor["id"]
+        assert self.team.json("/api/accounts")["total"] == 0
+        self.team.raw("/api/invitations", "POST", {}, expected=(403,))
+        passed(
+            "administrator-only invitations, atomic single use across concurrent registrations and login without contributions"
+        )
+
+    def setup(self):
         self.pool = self.web.json(
             "/api/pools",
             "POST",
@@ -56,41 +114,29 @@ class RelayChecks:
                 "headers": {"X-Fixture-Pool": "configured"},
             },
         )["id"]
-        public = self.team.json("/api/public/pools")
-        assert {row["id"] for row in public["items"]} == {self.pool}
+        pools = self.team.json("/api/pools")
+        assert {row["id"] for row in pools["items"]} == {self.pool}
         self.web.raw(
             "/api/pools/" + self.pool,
             "PATCH",
             {"headers": {"Authorization": "forbidden"}},
             expected=(400, 422),
         )
-        registration = {
-            "name": "Contributor",
-            "email": "contributor@example.test",
-            "password": "test-password-4-relay",
+        contribution = {
+            "name": "Primary",
             "pool_id": self.pool,
-            "account_name": "Primary",
-            "credential": "fixture-account-a",
             "max_concurrency": 1,
         }
-        self.team.raw("/api/auth/register", "POST", {**registration, "credential": ""}, expected=(400, 422))
-        self.contributor = self.team.json("/api/auth/register", "POST", registration)
-        members = self.web.json("/api/members")
-        assert members["total"] == 2
-        self.account = self.team.json("/api/accounts?pool_id=" + self.pool)["items"][0]["id"]
-        self.team.raw(
-            "/api/accounts",
-            "POST",
-            {
-                "name": "Duplicate",
-                "pool_id": self.pool,
-                "credential": "fixture-account-a",
-                "max_concurrency": 9,
-            },
-            expected=(409,),
-        )
+        self.team.raw("/api/accounts", "POST", contribution, expected=(400,))
+        contribution["credential"] = "fixture-account-a"
+        account = self.team.json("/api/accounts", "POST", contribution)
+        assert account["owner_id"] == self.contributor["id"] and account["pool_id"] == self.pool
+        self.account = account["id"]
+        self.team.raw("/api/accounts", "POST", {**contribution, "name": "Duplicate"}, expected=(409,))
+        assert self.team.json("/api/accounts?pool_id=" + self.pool)["total"] == 1
         model = self.web.json("/api/models", "POST", {"name": "team-model", "enabled": True})
         self.model = model["id"]
+        self.web.raw("/api/models", "POST", {"name": " team-model "}, expected=(409,))
         for protocol in ("chat", "responses", "messages"):
             self.web.json(
                 "/api/mappings",
@@ -113,7 +159,9 @@ class RelayChecks:
         models = self.stack.second.json("/v1/models", headers=self.headers())
         assert "team-model" in [m["id"] for m in models["data"]]
         self.stack.gate.raw("/v1/models", headers={"Authorization": "Bearer invalid"}, expected=(401,))
-        passed("atomic enrollment, permissions, one-time keys, protected headers and two configuration ACKs")
+        passed(
+            "member contributions, duplicate rejection, one-time keys, protected headers and two configuration ACKs"
+        )
 
     def headers(self, key=None):
         return {"Authorization": "Bearer " + (key or self.key)["token"]}
@@ -467,6 +515,7 @@ def main():
         stack.start(not args.no_build)
         checks = RelayChecks(stack)
         for case in (
+            checks.enrollment,
             checks.setup,
             checks.protocols,
             checks.leases,

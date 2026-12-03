@@ -17,7 +17,7 @@ x-gateway: &gateway
   depends_on:
     redis: {condition: service_healthy}
     topics: {condition: service_completed_successfully}
-  restart: unless-stopped
+  restart: "no"
   stop_grace_period: 20s
 
 services:
@@ -33,7 +33,7 @@ services:
       interval: 3s
       timeout: 3s
       retries: 30
-    restart: unless-stopped
+    restart: "no"
 
   redis:
     image: redis:7.4.2
@@ -44,7 +44,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
-    restart: unless-stopped
+    restart: "no"
 
   kafka:
     image: apache/kafka:3.9.1
@@ -71,7 +71,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
-    restart: unless-stopped
+    restart: "no"
 
   topics:
     image: apache/kafka:3.9.1
@@ -94,7 +94,7 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       topics: {condition: service_completed_successfully}
-    restart: unless-stopped
+    restart: "no"
 
   gateway:
     <<: *gateway
@@ -106,7 +106,7 @@ services:
     image: ${RELAY_IMAGE_PREFIX:-relay-share}-frontend:local
     ports: ['127.0.0.1:${RELAY_HTTP_PORT:-18741}:80']
     depends_on: [platform, gateway]
-    restart: unless-stopped
+    restart: "no"
 
   gateway2:
     <<: *gateway

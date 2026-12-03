@@ -85,29 +85,65 @@ test('key creation displays token once, revocation requires confirmation', async
   await expect(page.getByText('已撤销', { exact: true })).toBeVisible()
 })
 
-test('registration contributes first account, member sees shared usage and scoped controls', async ({
-  page,
-  api,
-}) => {
+test('public entry has only two actions and login returns to the requested page', async ({ page, api }, info) => {
   api.member = null
   await page.goto('/pools')
-  await page.getByRole('button', { name: '贡献账号加入' }).click()
-  await page.getByLabel('成员名称').fill('新成员')
+  await expect(page.getByRole('main')).toHaveText(/^登录\s*注册$/)
+  await expect(page.getByRole('button')).toHaveCount(2)
+  await page.screenshot({ path: info.outputPath('public-entry.png') })
+  await page.getByRole('button', { name: '登录' }).click()
+  await expect(page.locator('form input')).toHaveCount(2)
+  expect(await page.getByLabel('密码').getAttribute('minlength')).toBeNull()
+  expect(await page.getByLabel('密码').getAttribute('maxlength')).toBeNull()
+  await page.getByLabel('邮箱').fill('admin@example.local')
+  await page.getByLabel('密码').fill('fixture-password')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await expect(page.getByRole('heading', { name:'资源池' })).toBeVisible()
+  expect(Object.keys(api.calls.find(c => c.path === '/auth/login')!.body).sort()).toEqual(['email','password'])
+})
+
+test('admin creates a one-time invitation and invited member sees only allowed controls', async ({
+  page,
+  api,
+  context,
+}) => {
+  await page.goto('/members')
+  await page.getByRole('button', { name: '生成邀请码' }).click()
+  const dialog = page.getByRole('dialog', { name: '一次性邀请码' })
+  await expect(dialog).toBeVisible()
+  const code = await dialog.locator('code').innerText()
+  await context.grantPermissions(['clipboard-read','clipboard-write'])
+  await dialog.getByRole('button', { name: '复制邀请码' }).click()
+  expect(await page.evaluate(async expected => (await navigator.clipboard.readText()) === expected, code)).toBe(true)
+  await dialog.getByRole('button', { name: '完成' }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(api.calls.find(c=>c.path==='/invitations')?.body).toEqual({})
+  await page.getByRole('button', { name: '退出登录' }).click()
+  await page.getByRole('button', { name: '注册' }).click()
+  await expect(page.locator('form input')).toHaveCount(3)
   await page.getByLabel('邮箱').fill('joiner@example.local')
-  await page.getByLabel('密码', { exact: true }).fill('fixture-password')
-  await page.getByLabel('所属站点', { exact: true }).selectOption('pool-1')
-  await page.getByLabel('账号名称').fill('测试账号')
-  await page.getByLabel('上游凭证').fill('test-token')
-  await page.getByRole('button', { name: '贡献并加入' }).click()
-  await expect(page.getByRole('heading', { name: '资源池', exact: true })).toBeVisible()
+  const newPassword = page.getByLabel('密码', { exact: true })
+  await expect(newPassword).toHaveAttribute('minlength', '8')
+  await expect(newPassword).toHaveAttribute('maxlength', '256')
+  await newPassword.fill('short')
+  await page.getByLabel('邀请码', { exact: true }).fill('invalid-fixture')
+  await page.getByRole('button', { name: '注册', exact: true }).click()
+  expect(api.calls.some(c => c.path === '/auth/register')).toBe(false)
+  await newPassword.fill('fixture-password')
+  await page.getByRole('button', { name: '注册', exact: true }).click()
+  await expect(page.locator('form').getByRole('alert')).toHaveText('邀请码无效或已使用')
+  await expect(page.getByLabel('邮箱')).toHaveValue('joiner@example.local')
+  await page.getByLabel('邀请码', { exact: true }).fill(code)
+  await page.getByRole('button', { name: '注册', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '团体总览', exact: true })).toBeVisible()
+  await page.getByRole('navigation').getByRole('link', { name:'成员与密钥' }).click()
+  await expect(page.getByRole('button', { name:'生成邀请码' })).toHaveCount(0)
+  await page.getByRole('navigation').getByRole('link', { name:'资源池' }).click()
   await expect(page.getByRole('button', { name: '添加站点' })).toHaveCount(0)
   await page.getByRole('button', { name: '北岸站', exact: true }).click()
   await expect(page.getByRole('button', { name: '贡献账号', exact: true })).toBeVisible()
-  expect(api.calls.find((c) => c.path === '/auth/register')?.body).toMatchObject({
-    pool_id: 'pool-1',
-    account_name: '测试账号',
-    max_concurrency: 5,
-  })
+  expect(Object.keys(api.calls.find(c => c.path === '/auth/register')!.body).sort()).toEqual(['email','invite_code','password'])
+  expect(api.calls.some(c => c.path === '/public/pools')).toBe(false)
   await page.getByRole('navigation').getByRole('link', { name: '请求记录' }).click()
   await expect(page.getByText('req-one', { exact: true })).toBeVisible()
 })

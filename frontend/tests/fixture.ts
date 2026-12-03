@@ -3,6 +3,7 @@ import type { Page, Route } from '@playwright/test'
 import type {
   Account,
   ConfigStatus,
+  CreatedInvitation,
   CreatedKey,
   Key,
   Mapping,
@@ -114,6 +115,7 @@ export class ApiFixture {
   accounts = [{ ...account }]
   models = [{ ...model }]
   keys: Key[] = []
+  invitation: CreatedInvitation | null = null
   mappings: Mapping[] = []
   requests = Array.from({ length: 13 }, (_, i) => ({
     ...request,
@@ -147,8 +149,22 @@ export class ApiFixture {
     if (this.errorPath === path) return send({ error: { message: '测试中的读取失败' } }, 502)
     if (path === '/auth/me')
       return this.member ? send(this.member) : send({ error: { message: '未登录' } }, 401)
-    if (path === '/auth/login' || path === '/auth/register') {
-      this.member = { ...member, role: 'member' }
+    if (path === '/auth/login') {
+      this.member = { ...member }
+      return send(this.member)
+    }
+    if (path === '/invitations' && method === 'POST') {
+      if (this.member?.role !== 'admin') return send({error: {message:'无此权限'}}, 403)
+      this.invitation = { id: 'fixture-invitation', code: 'fixture-invite-code', created_at: now }
+      return send(this.invitation, 201)
+    }
+    if (path === '/auth/register') {
+      if (!this.invitation || body.invite_code !== this.invitation.code) {
+        return send({ error: { code: 'invalid_invite', message: 'Invitation code is invalid or already used' } }, 400)
+      }
+      this.invitation = null
+      this.member = { ...member, id: 'invited', name: String(body.email), email: String(body.email), role: 'member' }
+      this.members.push(this.member)
       return send(this.member)
     }
     if (path === '/auth/logout') {
@@ -167,7 +183,6 @@ export class ApiFixture {
       return send({ items: rows.slice((p - 1) * s, p * s), total: rows.length, page: p, size: s })
     }
     if (path === '/runtime/history') return paginate([])
-    if (path === '/public/pools') return paginate(this.pools.map(({ id, name }) => ({ id, name })))
     if (path === '/members') return paginate(this.members)
     if (path === '/pools') return paginate(this.pools)
     if (path === '/models') return paginate(this.models)

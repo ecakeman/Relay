@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
   ArrowLeftRight,
@@ -30,20 +30,29 @@ const nav = [
   { path: '/guide', label: '接入说明', icon: BookOpen },
 ]
 const route = useRoute()
+const router = useRouter()
 const session = useSession()
 const config = useConfig()
 const mobileOpen = ref(false)
-const title = computed(() => nav.find((item) => item.path === route.path)?.label ?? '控制台')
+const title = computed(() => {
+  if (!session.member) return route.name === 'login' ? '登录' : route.name === 'register' ? '注册' : ''
+  return nav.find((item) => item.path === route.path)?.label ?? '控制台'
+})
 function expire() {
+  ElMessage.closeAll()
   session.member = null
   config.status = null
 }
 async function logout() {
   try {
     await api.post('/auth/logout')
+    session.starting = true
     expire()
+    await router.replace('/')
   } catch (cause) {
     ElMessage.error(errorText(cause))
+  } finally {
+    session.starting = false
   }
 }
 onMounted(() => {
@@ -57,11 +66,14 @@ watch(
     if (id) void config.refresh()
   },
 )
+watch([() => session.member?.id, () => route.meta.authPage], ([id, isAuthPage]) => {
+  if (id && isAuthPage) void router.replace('/')
+})
 watch(
   title,
   () => {
     mobileOpen.value = false
-    document.title = `${title.value} · Relay`
+    document.title = title.value ? `${title.value} · Relay` : 'Relay'
   },
   { immediate: true },
 )

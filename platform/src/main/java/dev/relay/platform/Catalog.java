@@ -60,15 +60,6 @@ class Catalog {
         this.credentials = credentials;
     }
 
-    Rows.Page publicPools(Map<String, String> query) {
-        return rows.page(
-                "id,name",
-                "FROM pools WHERE enabled AND NOT deleted",
-                "created_at DESC,id",
-                query,
-                List.of());
-    }
-
     Rows.Page list(Resource resource, Map<String, String> query) {
         StringBuilder from = new StringBuilder("FROM " + resource.table + " r WHERE NOT deleted");
         List<Object> args = new ArrayList<>();

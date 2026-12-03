@@ -14,6 +14,9 @@ export interface Member extends Named {
   enabled: boolean
   created_at: string
 }
+export interface LoginInput { email: string; password: string }
+export interface RegistrationInput extends LoginInput { invite_code: string }
+export interface CreatedInvitation { id: string; code: string; created_at: string }
 export interface Key extends Named {
   prefix: string
   enabled: boolean

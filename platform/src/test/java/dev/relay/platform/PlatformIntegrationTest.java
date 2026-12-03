@@ -57,20 +57,20 @@ class PlatformIntegrationTest {
                 obj().put("name", "verify-" + UUID.randomUUID()).put("base_url", "http://mock/"+UUID.randomUUID()+"/v1"));
     }
 
-    @Test void configurationUniquenessIncludesRegistrationReplacementAndSoftDeletion() {
+    @Test void configurationUniquenessIncludesContributionReplacementAndSoftDeletion() {
         var admin=admin(); var p=pool(admin);
         var duplicate=obj().put("name","alias-"+UUID.randomUUID()).put("base_url",p.path("base_url").asText().replace("http://mock","HTTP://MOCK:80")+"/");
         assertThatThrownBy(()->catalog.save(admin,Catalog.Resource.POOL,null,duplicate)).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
-        var first=identity.register(registration(id(p)));
-        var second=registration(id(p)).put("credential"," upstream-test-only ");
-        assertThatThrownBy(()->identity.register(second)).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        var first=identity.register(registration(admin));
+        var original=contribute(first,id(p));
+        var second=obj().put("pool_id",id(p).toString()).put("name","duplicate").put("credential"," upstream-test-only ");
+        assertThatThrownBy(()->catalog.save(admin,Catalog.Resource.ACCOUNT,null,second)).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
         var newAccount=obj().put("pool_id",id(p).toString()).put("name","second").put("credential","upstream-second");
         var created=catalog.save(admin,Catalog.Resource.ACCOUNT,null,newAccount);
         assertThatThrownBy(()->catalog.save(admin,Catalog.Resource.ACCOUNT,id(created),obj().put("credential","upstream-test-only"))).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
         assertThatThrownBy(()->catalog.save(admin,Catalog.Resource.ACCOUNT,null,newAccount)).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
-        var old=catalog.list(Catalog.Resource.ACCOUNT,Map.of("owner_id",first.member().path("id").asText())).items().getFirst();
-        catalog.delete(admin,Catalog.Resource.ACCOUNT,id(old));
-        identity.register(second);
+        catalog.delete(admin,Catalog.Resource.ACCOUNT,id(original));
+        catalog.save(admin,Catalog.Resource.ACCOUNT,null,second);
         var model=obj().put("name","reuse-"+UUID.randomUUID());
         var firstModel=catalog.save(admin,Catalog.Resource.MODEL,null,model);
         catalog.delete(admin,Catalog.Resource.MODEL,id(firstModel));
@@ -80,18 +80,20 @@ class PlatformIntegrationTest {
         assertThat(id(catalog.save(admin,Catalog.Resource.POOL,null,duplicate))).isNotEqualTo(id(p));
     }
 
-    private ObjectNode registration(UUID pool) {
-        return obj().put("name", "Contributor")
-                .put("email", UUID.randomUUID() + "@test.invalid")
+    private ObjectNode registration(Identity.Actor admin) {
+        return obj().put("email", UUID.randomUUID() + "@test.invalid")
                 .put("password", "only-in-integration")
-                .put("account_name", "Test contribution")
-                .put("credential", "upstream-test-only")
-                .put("pool_id", pool.toString());
+                .put("invite_code", identity.invite(admin).path("code").textValue());
+    }
+
+    private ObjectNode contribute(Identity.Login member, UUID pool) {
+        return catalog.save(identity.authenticate(member.token()), Catalog.Resource.ACCOUNT, null,
+                obj().put("name", "Test contribution").put("credential", "upstream-test-only").put("pool_id", pool.toString()));
     }
 
     @Test void contributedAccountKeepsItsOriginUntilWithdrawal() {
-        var actor=admin(); var p=pool(actor); var member=identity.register(registration(id(p)));
-        var a=catalog.list(Catalog.Resource.ACCOUNT,Map.of("owner_id",member.member().path("id").asText())).items().getFirst();
+        var actor=admin(); var p=pool(actor); var member=identity.register(registration(actor));
+        var a=contribute(member,id(p));
         String old=p.path("base_url").textValue();
         catalog.save(actor,Catalog.Resource.ACCOUNT,id(a),obj().put("enabled",false));
         for(String next:java.util.List.of(old.replace("http:","https:"),old.replace("mock/","mock:1234/"),old.replace("mock/","other-site/")))
@@ -104,6 +106,7 @@ class PlatformIntegrationTest {
 
     @Test void oversizedConfigurationReturns413AndRollsBackBusinessChangeAndOutbox() throws Exception {
         var actor=admin(); var memberSession=identity.login(obj().put("email",System.getenv("BOOTSTRAP_EMAIL")).put("password",System.getenv("BOOTSTRAP_PASSWORD")));
+        var registration=registration(actor);
         var before=config.status().get("version");
         String prefix="size-test-"+UUID.randomUUID();
         var headers=obj();
@@ -112,6 +115,11 @@ class PlatformIntegrationTest {
             for(int i=0;i<15;i++) rows.db.update("INSERT INTO pools(id,name,base_url,headers,config_version) VALUES(?,?,?,?::jsonb,0)",UUID.randomUUID(),prefix+i,"http://demo/"+prefix+i,headers.toString());
             mvc.perform(post("/api/models").cookie(new Cookie(WebAccess.COOKIE,memberSession.token())).contentType("application/json").content(obj().put("name",prefix).toString()))
                     .andExpect(status().isPayloadTooLarge()).andExpect(jsonPath("$.error.code").value("configuration_too_large"));
+            mvc.perform(post("/api/auth/register").contentType("application/json").content(registration.toString()))
+                    .andExpect(status().isPayloadTooLarge()).andExpect(cookie().doesNotExist(WebAccess.COOKIE));
+            assertThat(rows.db.queryForObject("SELECT count(*) FROM members WHERE email=?",Integer.class,registration.path("email").textValue())).isZero();
+            assertThat(rows.db.queryForObject("SELECT used_by IS NULL AND used_at IS NULL FROM invitations WHERE code_hash=?",Boolean.class,
+                    Credentials.hash(registration.path("invite_code").textValue()))).isTrue();
             assertThat(config.status().get("version")).isEqualTo(before);
             assertThat(rows.db.queryForObject("SELECT count(*) FROM models WHERE name=?",Integer.class,prefix)).isZero();
             assertThat(rows.db.queryForObject("SELECT count(*) FROM config_outbox WHERE version>?",Integer.class,before)).isZero();
@@ -169,7 +177,7 @@ class PlatformIntegrationTest {
     void httpAuthorizationAndContributorLifecycle() throws Exception {
         var a = admin();
         var p = pool(a);
-        var body = registration(id(p));
+        var body = registration(a);
         var register =
                 mvc.perform(
                                 post("/api/auth/register")
@@ -189,6 +197,11 @@ class PlatformIntegrationTest {
                 .andExpect(status().isForbidden());
         mvc.perform(get("/api/usage")).andExpect(status().isUnauthorized());
         var user = json.readTree(register.getContentAsString());
+        mvc.perform(get("/api/accounts").cookie(session).param("owner_id",user.path("id").asText()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        mvc.perform(post("/api/accounts").cookie(session).contentType("application/json")
+                        .content(obj().put("name","Account").put("pool_id",id(p).toString()).put("credential","upstream-test-only").toString()))
+                .andExpect(status().isOk());
         var result =
                 mvc.perform(
                                 get("/api/accounts")
@@ -220,7 +233,7 @@ class PlatformIntegrationTest {
                 .andExpect(status().isNoContent());
         assertThat(identity.authenticate(session.getValue()).id().toString())
                 .isEqualTo(user.path("id").asText());
-        var bad = registration(UUID.randomUUID());
+        var bad = body.deepCopy().put("email", UUID.randomUUID()+"@test.invalid");
         assertThatThrownBy(() -> identity.register(bad)).isInstanceOf(ApiFault.class);
         assertThat(
                         rows.db.queryForObject(
@@ -234,7 +247,8 @@ class PlatformIntegrationTest {
     void publishesConsistentEncryptedSnapshotsAndPersistsPerGatewayAcks() throws Exception {
         var a = admin();
         var p = pool(a);
-        var member = identity.register(registration(id(p)));
+        var member = identity.register(registration(a));
+        contribute(member,id(p));
         var model =
                 catalog.save(
                         a,
@@ -305,12 +319,9 @@ class PlatformIntegrationTest {
     void kafkaNormalizationAndReplayOnlyCountEachRequestOnce() throws Exception {
         var a = admin();
         var p = pool(a);
-        var u = identity.register(registration(id(p)));
+        var u = identity.register(registration(a));
         String member = u.member().path("id").asText(), instance = "usage-fixture";
-        var account =
-                catalog.list(Catalog.Resource.ACCOUNT, Map.of("owner_id", member))
-                        .items()
-                        .getFirst();
+        var account = contribute(u,id(p));
         String now = Instant.now().toString();
         var request =
                 event("request_finished")

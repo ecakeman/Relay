@@ -21,10 +21,60 @@ const pageErrors = []
 page.on('pageerror', (e) => pageErrors.push(e.message))
 const modelName = `ui-smoke-${randomUUID()}`
 let createdId
+
+async function fillSecret(field, value) {
+  try {
+    await field.fill(value)
+  } catch {
+    throw new Error('Could not fill a protected field in the browser test.')
+  }
+}
+
+async function verifyInviteRegistration() {
+  await page.getByRole('button', { name: '生成邀请码', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '一次性邀请码' })
+  await expect(dialog).toBeVisible()
+  const code = await dialog.locator('code').innerText()
+  assert.ok(code.length > 0, 'Invitation generation returned an empty code')
+  await expect(dialog.getByRole('button', { name: '复制邀请码' })).toBeVisible()
+  await dialog.getByRole('button', { name: '完成' }).click()
+  const guest = await browser.newContext({ baseURL, locale: 'zh-CN' })
+  try {
+    const guestPage = await guest.newPage()
+    guestPage.on('pageerror', (e) => pageErrors.push(e.message))
+    await guestPage.goto('/')
+    await expect(guestPage.getByRole('main')).toHaveText(/^登录\s*注册$/)
+    await guestPage.getByRole('button', { name: '注册', exact: true }).click()
+    await expect(guestPage.locator('form input')).toHaveCount(3)
+    const guestEmail = `ui-invite-${randomUUID()}@example.invalid`
+    await guestPage.getByLabel('邮箱').fill(guestEmail)
+    await fillSecret(guestPage.getByLabel('密码', { exact: true }), `Test!${randomUUID()}`)
+    await guestPage.getByLabel('邀请码', { exact: true }).fill(`invalid-test-${randomUUID()}`)
+    const invalid = guestPage.waitForResponse(r => r.url().endsWith('/api/auth/register') && r.request().method() === 'POST')
+    await guestPage.getByRole('button', { name: '注册', exact: true }).click()
+    const rejected = await invalid
+    assert.equal(rejected.status(), 400)
+    assert.equal((await rejected.json()).error?.code, 'invalid_invite')
+    await expect(guestPage.locator('form').getByRole('alert')).toHaveText('邀请码无效或已使用')
+    await expect(guestPage.getByLabel('邮箱')).toHaveValue(guestEmail)
+    await fillSecret(guestPage.getByLabel('邀请码', { exact: true }), code)
+    await guestPage.getByRole('button', { name: '注册', exact: true }).click()
+    await expect(guestPage.getByRole('heading', { name: '团体总览' })).toBeVisible()
+    await guestPage.getByRole('navigation').getByRole('link', { name: '成员与密钥' }).click()
+    await expect(guestPage.getByRole('heading', { name: '团队目录' })).toBeVisible()
+    await expect(guestPage.getByRole('button', { name: '生成邀请码' })).toHaveCount(0)
+    const denied = await guest.request.post('/api/invitations', {data: {}})
+    assert.equal(denied.status(), 403, 'Invitation generation must require an admin')
+  } finally {
+    await guest.close()
+  }
+}
+
 try {
   await page.goto('/')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
   await page.getByLabel('邮箱').fill(email)
-  await page.getByLabel('密码', { exact: true }).fill(password)
+  await fillSecret(page.getByLabel('密码', { exact: true }), password)
   await page.locator('form').getByRole('button', { name: '登录', exact: true }).click()
   await expect(page.getByRole('heading', { name: '团体总览' })).toBeVisible()
   await expect(page.locator('.metrics')).toBeVisible()
@@ -35,6 +85,7 @@ try {
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
     await expect(page.getByRole('status')).toHaveCount(0)
     await expect(page.getByRole('alert')).toHaveCount(0)
+    if (name === '成员与密钥') await verifyInviteRegistration()
     if (name === '请求记录' && expectedRequestId) {
       await page.getByLabel('按请求 ID 查看').fill(expectedRequestId)
       await page.getByRole('button', { name: '查找请求' }).click()
@@ -78,7 +129,7 @@ try {
   }
   assert.deepEqual(pageErrors, [])
   console.log(
-    'Compose browser checks passed: sign-in, six routes, model CRUD, mobile navigation and layout.',
+    'Compose browser checks passed: sign-in, admin invitation, member registration, six routes, model CRUD and mobile layout.',
   )
 } finally {
   try {

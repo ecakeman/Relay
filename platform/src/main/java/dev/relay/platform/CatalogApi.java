@@ -20,11 +20,6 @@ class CatalogApi {
         this.config = config;
     }
 
-    @GetMapping("/public/pools")
-    Rows.Page pools(@RequestParam Map<String, String> query) {
-        return catalog.publicPools(query);
-    }
-
     @GetMapping(PATH)
     Rows.Page list(@PathVariable String resource, @RequestParam Map<String, String> query) {
         return catalog.list(Catalog.Resource.path(resource), query);

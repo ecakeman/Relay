@@ -18,7 +18,6 @@ class WebAccess implements HandlerInterceptor, WebMvcConfigurer {
     private static final Set<String> PUBLIC =
             Set.of(
                     "GET /api/health",
-                    "GET /api/public/pools",
                     "POST /api/auth/login",
                     "POST /api/auth/register");
     private final Identity identity;

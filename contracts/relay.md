@@ -7,9 +7,9 @@
 | 方法与路径 | 用途及请求体 | 成功响应 |
 | --- | --- | --- |
 | GET /health | Java 初始化就绪检查。引导事务提交前返回 503 | `{status}` |
-| GET /public/pools | 注册页选择已有启用站点，支持分页 | 分页 `{id,name}` |
 | POST /auth/login | `{email,password}` | Member |
-| POST /auth/register | `{name,email,password,pool_id,account_name,credential,max_concurrency}`。注册和贡献该账号在一个事务内完成 | Member |
+| POST /auth/register | `{email,password,invite_code}`。消费一个由管理员签发的邀请码并创建成员，初始显示名取规范化后的邮箱 | Member |
+| POST /invitations | 管理员生成一个邀请码，请求体 `{}`。每个码限一次成功注册 | 201 `{id,code,created_at}`，明文仅此时返回 |
 | GET /auth/me · POST /auth/logout | 当前会话、退出 | Member 或 204 |
 | GET /members · PATCH /members/{id} | 团队目录。管理员可改 `{enabled}` | 分页 Member 或 Member |
 | GET /keys · POST /keys · DELETE /keys/{id} | 当前用户的 Key。创建传 `{name}`。撤销后失效 | 分页 Key、`{id,name,prefix,enabled,created_at,token}` 或 204 |

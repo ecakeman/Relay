@@ -522,12 +522,24 @@ td.mono,
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-.auth-sheet .brand {
-  margin-bottom: 27px;
+.auth-entry {
+  width: min(100%, 308px);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.auth-entry button {
+  min-height: 44px;
+  font-size: 15px;
+}
+.auth-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 20px;
 }
 .auth-sheet h1 {
   font-size: 23px;
-  margin-bottom: 20px;
 }
 .form-grid {
   display: grid;
@@ -542,13 +554,9 @@ td.mono,
   font-weight: 580;
   color: #3e4e44;
 }
-.field-pair,
 .header-fields {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 9px;
-}
-.header-fields {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
 }
 .form-actions {

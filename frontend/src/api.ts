@@ -37,7 +37,9 @@ export const api = {
 
 export function errorText(error: unknown): string {
   if (axios.isAxiosError(error)) {
-    const message = error.response?.data?.error?.message
+    const failure = error.response?.data?.error
+    if (failure?.code === 'invalid_invite') return '邀请码无效或已使用'
+    const message = failure?.message
     if (typeof message === 'string' && message) return message
     if (error.response?.status === 403) return '当前成员没有这项权限。'
     if (error.response?.status) return `请求失败（HTTP ${error.response.status}）。`

@@ -48,6 +48,12 @@ class MemberApi {
         return signedIn(identity.register(body), response);
     }
 
+    @PostMapping("/invitations")
+    @ResponseStatus(HttpStatus.CREATED)
+    ObjectNode invite(@RequestAttribute Identity.Actor actor) {
+        return identity.invite(actor);
+    }
+
     private ObjectNode signedIn(Identity.Login login, HttpServletResponse response) {
         cookie(response, login.token(), Duration.ofDays(7));
         return login.member();

@@ -8,6 +8,7 @@ import { confirmAction, dateTime, usePage } from '../data'
 import { useConfig, useSession } from '../stores'
 import type { Member } from '../types'
 import MemberKeys from '../components/MemberKeys.vue'
+import InviteMember from '../components/InviteMember.vue'
 import MemberContributions from '../components/MemberContributions.vue'
 import ListState from '../components/ListState.vue'
 import Pager from '../components/Pager.vue'
@@ -29,7 +30,7 @@ function toggle(m: Member) {
 }
 </script>
 <template>
-  <div class="page-head"><h1>成员与密钥</h1></div>
+  <div class="page-head"><h1>成员与密钥</h1><InviteMember v-if="session.admin"/></div>
   <div class="tabs">
     <button :class="{ selected: tab === 'members' }" @click="tab = 'members'">团队成员</button
     ><button :class="{ selected: tab === 'keys' }" @click="tab = 'keys'">我的 API Key</button>

@@ -1,95 +1,75 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
-import { ArrowRight } from 'lucide-vue-next'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ArrowLeft, LogIn, UserPlus } from 'lucide-vue-next'
 import { api } from '../api'
 import { useFormAction } from '../data'
 import { useSession } from '../stores'
-import type { Member } from '../types'
-import Brand from './Brand.vue'
-import ResourceSelect from './ResourceSelect.vue'
+import type { LoginInput, Member, RegistrationInput } from '../types'
+
+const route = useRoute()
+const router = useRouter()
 const session = useSession()
-const mode = ref<'login' | 'register'>('login')
-const form = reactive({
-  email: '',
-  password: '',
-  name: '',
-  pool_id: '',
-  account_name: '',
-  credential: '',
-  max_concurrency: 5,
-})
+const mode = computed(() => route.name === 'login' || route.name === 'register' ? route.name : null)
+const email = ref('')
+const password = ref('')
+const invitation = ref('')
 const { saving, error, run } = useFormAction()
+
 watch(mode, () => {
   error.value = ''
-  form.password = ''
-  form.credential = ''
+  password.value = ''
+  invitation.value = ''
 })
+
+function enter(name: 'login' | 'register') {
+  void router.push({ name, query: route.fullPath === '/' ? {} : { next: route.fullPath } })
+}
+
+function destination() {
+  const next = route.query.next
+  if (typeof next !== 'string' || !next.startsWith('/') || next.startsWith('//') || next.includes('\\')) return '/'
+  const target = router.resolve(next)
+  return target.name && !target.meta.authPage ? target.fullPath : '/'
+}
+
 function submit() {
   void run(async () => {
-    const payload = mode.value === 'login' ? { email: form.email, password: form.password } : { ...form }
-    session.member = await api.post<Member>(`/auth/${mode.value}`, payload)
-    form.password = ''
-    form.credential = ''
+    const login: LoginInput = { email: email.value, password: password.value }
+    const body: LoginInput | RegistrationInput = mode.value === 'register'
+      ? { ...login, invite_code: invitation.value }
+      : login
+    const result = await api.post<Member>(`/auth/${mode.value}`, body)
+    password.value = ''
+    invitation.value = ''
+    await router.replace(destination())
+    session.member = result
   })
 }
 </script>
+
 <template>
   <div class="auth-screen">
-    <main class="auth-sheet">
-      <Brand />
-      <h1>{{ mode === 'login' ? '登录资源控制台' : '加入团队' }}</h1>
-      <div class="tabs">
-        <button :class="{ selected: mode === 'login' }" @click="mode = 'login'">登录</button
-        ><button :class="{ selected: mode === 'register' }" @click="mode = 'register'">
-          贡献账号加入
-        </button>
+    <main v-if="!mode" class="auth-entry" aria-label="账号入口">
+      <button type="button" class="primary" @click="enter('login')"><LogIn/>登录</button>
+      <button type="button" @click="enter('register')"><UserPlus/>注册</button>
+    </main>
+    <main v-else class="auth-sheet">
+      <div class="auth-title">
+        <button class="icon" type="button" title="返回" aria-label="返回" :disabled="saving" @click="router.push(destination())"><ArrowLeft/></button>
+        <h1>{{ mode === 'login' ? '登录' : '注册' }}</h1>
       </div>
       <form class="form-grid" @submit.prevent="submit">
-        <label v-if="mode === 'register'"
-          >成员名称<input v-model.trim="form.name" required maxlength="120" autocomplete="name"
+        <label>邮箱<input v-model.trim="email" type="email" required autocomplete="username"/></label>
+        <label>密码<input
+          v-model="password" type="password" required
+          :minlength="mode === 'register' ? 8 : undefined"
+          :maxlength="mode === 'register' ? 256 : undefined"
+          :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
         /></label>
-        <label
-          >邮箱<input v-model.trim="form.email" required type="email" autocomplete="username"
-        /></label>
-        <label
-          >密码<input
-            v-model="form.password"
-            required
-            type="password"
-            :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
-        /></label>
-        <template v-if="mode === 'register'"
-          ><h3>首个贡献账号</h3>
-          <label
-            >所属站点<ResourceSelect
-              v-model="form.pool_id"
-              path="/public/pools"
-              label="所属站点"
-              required
-          /></label>
-          <div class="field-pair">
-            <label>账号名称<input v-model.trim="form.account_name" required /></label
-            ><label
-              >最大并发<input
-                v-model.number="form.max_concurrency"
-                type="number"
-                required
-                min="1"
-                step="1"
-            /></label>
-          </div>
-          <label
-            >上游凭证<input
-              v-model="form.credential"
-              required
-              type="password"
-              autocomplete="new-password"
-          /></label>
-        </template>
+        <label v-if="mode === 'register'">邀请码<input v-model.trim="invitation" required autocomplete="off" autocapitalize="none" spellcheck="false"/></label>
         <div v-if="error" class="field-error" role="alert">{{ error }}</div>
-        <button class="primary" :disabled="saving">
-          {{ saving ? '正在提交…' : mode === 'login' ? '登录' : '贡献并加入' }}<ArrowRight />
-        </button>
+        <button class="primary" :disabled="saving">{{ saving ? '正在提交…' : mode === 'login' ? '登录' : '注册' }}</button>
       </form>
     </main>
   </div>

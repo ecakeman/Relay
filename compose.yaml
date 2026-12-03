@@ -29,14 +29,16 @@ services:
   rabbitmq:
     image: rabbitmq:4.3.8-management
     hostname: rabbitmq
+    command: [bash, /etc/rabbitmq/relay-start.sh]
     restart: unless-stopped
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-relay}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?run scripts/init_env.py}
     volumes:
       - rabbit-data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/start.sh:/etc/rabbitmq/relay-start.sh:ro
     healthcheck:
-      test: [CMD, rabbitmq-diagnostics, -q, check_port_connectivity]
+      test: [CMD-SHELL, 'test -f /tmp/relay-queue-policies.ready && rabbitmq-diagnostics -q check_port_connectivity']
       interval: 10s
       timeout: 10s
       retries: 15
@@ -109,6 +111,7 @@ services:
       INITIAL_CREDITS: ${INITIAL_CREDITS:-100}
     depends_on:
       postgres: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
     healthcheck:
       test: [CMD, curl, -fsS, http://127.0.0.1:8080/actuator/health/liveness]
       interval: 8s

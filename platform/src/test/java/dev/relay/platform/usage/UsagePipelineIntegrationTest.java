@@ -12,11 +12,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageBuilder;
+import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.autoconfigure.amqp.RabbitAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -29,6 +34,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -66,7 +72,11 @@ class UsagePipelineIntegrationTest {
     static final PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16");
 
     @Container
-    static final RabbitMQContainer broker = new RabbitMQContainer("rabbitmq:4.3.8-management");
+    static final RabbitMQContainer broker =
+            new RabbitMQContainer("rabbitmq:4.3.8-management")
+                    .withEnv(
+                            "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS",
+                            "-rabbit dead_letter_worker_publisher_confirm_timeout 1000");
 
     @DynamicPropertySource
     static void environment(DynamicPropertyRegistry r) {
@@ -255,8 +265,7 @@ class UsagePipelineIntegrationTest {
             assertThat(claims).hasSize(1);
             first = claims.getFirst();
         }
-        // Restore a missing binding, then simulate exit after broker ACK but before outbox
-        // confirmation.
+        // A new physical connection repairs the binding. Crash after ACK and before outbox confirm.
         rabbit.execute(
                 channel -> {
                     channel.queueUnbind(
@@ -265,6 +274,7 @@ class UsagePipelineIntegrationTest {
                             UsageTopology.ROUTING_KEY);
                     return null;
                 });
+        ((CachingConnectionFactory) rabbit.getConnectionFactory()).resetConnection();
         publisher.publish(first);
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertChargedOnce(o, id));
         db.update(
@@ -306,9 +316,251 @@ class UsagePipelineIntegrationTest {
             }
         }
         var errors = health.snapshot().errors();
-        assertThat(errors).filteredOn(e -> e.requestId() == null).hasSize(4);
-        assertThat(errors).filteredOn(e -> e.reason().equals("IllegalArgumentException: Invalid usage requestId"))
-                .extracting(UsageHealth.ConsumerError::queue).containsExactlyInAnyOrderElementsOf(UsageTopology.QUEUES);
+        assertThat(errors).filteredOn(e -> e.requestId() == null)
+                .hasSize(4).allMatch(e -> e.attempts() == 4);
+        assertThat(errors)
+                .filteredOn(
+                        e -> e.reason().equals("IllegalArgumentException: Invalid usage requestId"))
+                .extracting(UsageHealth.ConsumerError::queue)
+                .containsExactlyInAnyOrderElementsOf(UsageTopology.QUEUES);
+    }
+
+    @Test
+    void partiallyAcceptedPublishKeepsOriginalOutboxForRetryWithoutChargingTwice()
+            throws Exception {
+        var listener = listeners.getListenerContainer("usageAnalytics");
+        listener.stop();
+        String queue = UsageTopology.ANALYTICS;
+        try {
+            limitAndFill(queue, 1, 8192);
+            Owner o = owner();
+            UUID id = id(collect(o));
+            assertThat(publisher.publishOne()).isFalse();
+            assertThat(
+                            db.queryForObject(
+                                    "SELECT published_at IS NULL AND claim_token IS NULL AND"
+                                        + " attempts=1 AND last_error LIKE '%Broker rejected%' FROM"
+                                        + " usage_outbox WHERE request_id=?",
+                                    Boolean.class, id))
+                    .isTrue();
+            await().atMost(Duration.ofSeconds(10))
+                    .untilAsserted(
+                            () -> {
+                                assertThat(count("ledger_entries", id)).isOne();
+                                assertThat(balance(o)).isEqualByComparingTo("-2");
+                                assertThat(count("usage_statistics", id)).isZero();
+                            });
+
+            drainFillers(queue);
+            listener.start();
+            await().atMost(Duration.ofSeconds(20)).until(publisher::publishOne);
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertChargedOnce(o, id));
+            assertThat(
+                            db.queryForObject(
+                                    "SELECT published_at IS NOT NULL AND last_error IS NULL AND"
+                                        + " attempts=1 FROM usage_outbox WHERE request_id=?",
+                                    Boolean.class,
+                                    id))
+                    .isTrue();
+        } finally {
+            rabbitCtl("clear_operator_policy", "pressure-" + queue);
+            if (!listener.isRunning()) {
+                drainFillers(queue);
+                listener.start();
+            }
+        }
+    }
+
+    @Test
+    void fullDeadLetterQueueRetainsFailedDeliveryUntilSpaceIsReleased() throws Exception {
+        String source = UsageTopology.BILLING;
+        String dead = source + ".dlq";
+        String messageId = UUID.randomUUID().toString();
+        var poison =
+                MessageBuilder.withBody("{}".getBytes(StandardCharsets.UTF_8))
+                        .setMessageId(messageId)
+                        .build();
+        try {
+            int fillers = limitAndFill(dead, 1000, FILLER.length);
+            assertThat(sendConfirmed(source, poison).isAck()).isTrue();
+            await().atMost(Duration.ofSeconds(20))
+                    .untilAsserted(
+                            () ->
+                                    assertThat(
+                                                    db.queryForObject(
+                                                            "SELECT coalesce(max(attempts),0) FROM"
+                                                                + " usage_delivery_errors WHERE"
+                                                                + " queue_name=? AND request_id=?",
+                                                            Integer.class,
+                                                            source,
+                                                            messageId))
+                                            .isEqualTo(4));
+            // Quorum's messages_dlx includes messages held by the at-least-once worker.
+            String retained =
+                    "proplists:get_value(messages_dlx,rabbit_quorum_queue:infos("
+                            + "rabbit_misc:r(<<\"/\">>,queue,<<\""
+                            + source
+                            + "\">>),[messages_dlx])).";
+            await().atMost(Duration.ofSeconds(15))
+                    .untilAsserted(
+                            () -> assertThat(rabbitCtl("eval", retained).trim()).isEqualTo("1"));
+            for (int i = 0; i < fillers; i++) {
+                assertThat(rabbit.receive(dead, 3000).getBody()).isEqualTo(FILLER);
+            }
+            Message recovered = rabbit.receive(dead, 20_000);
+            assertThat(recovered).isNotNull();
+            assertThat(recovered.getMessageProperties().getMessageId()).isEqualTo(messageId);
+            assertThat(recovered.getMessageProperties().getXDeathHeader()).isNotEmpty();
+            assertThat(recovered.getBody()).isEqualTo(poison.getBody());
+        } finally {
+            rabbitCtl("clear_operator_policy", "pressure-" + dead);
+            while (rabbit.receive(dead) != null) {}
+        }
+    }
+
+    private static final byte[] FILLER = "test pressure".getBytes(StandardCharsets.UTF_8);
+
+    private int limitAndFill(String queue, int maxLength, int maxBytes) throws Exception {
+        String policy =
+                mapper.createObjectNode()
+                        .put("max-length", maxLength)
+                        .put("max-length-bytes", maxBytes)
+                        .put("overflow", "reject-publish")
+                        .toString();
+        rabbitCtl(
+                "set_operator_policy",
+                "--apply-to",
+                "quorum_queues",
+                "pressure-" + queue,
+                "^" + queue.replace(".", "\\.") + "$",
+                policy);
+        Message filler = MessageBuilder.withBody(FILLER).build();
+        for (int accepted = 0; accepted < 32; accepted++) {
+            if (!sendConfirmed(queue, filler).isAck()) {
+                assertThat(accepted).isPositive();
+                return accepted;
+            }
+        }
+        throw new AssertionError("Expected reject-publish from full queue " + queue);
+    }
+
+    private CorrelationData.Confirm sendConfirmed(String queue, Message message) throws Exception {
+        var correlation = new CorrelationData();
+        rabbit.send("", queue, message, correlation);
+        var confirm = correlation.getFuture().get(5, TimeUnit.SECONDS);
+        assertThat(correlation.getReturned()).isNull();
+        return confirm;
+    }
+
+    private void drainFillers(String queue) {
+        Message next;
+        while ((next = rabbit.receive(queue)) != null) assertThat(next.getBody()).isEqualTo(FILLER);
+    }
+
+    private static String rabbitCtl(String... args) throws Exception {
+        var command = new ArrayList<>(List.of("rabbitmqctl", "-q"));
+        command.addAll(List.of(args));
+        var result = broker.execInContainer(command.toArray(String[]::new));
+        assertThat(result.getExitCode())
+                .as("%s %s", result.getStdout(), result.getStderr())
+                .isZero();
+        return result.getStdout();
+    }
+
+    @Test
+    void incompatibleQueueFailsStartupAndReconnectUntilCompleteTopologyCanBeDeclared()
+            throws Exception {
+        String vhost = "topology-" + UUID.randomUUID();
+        rabbitCtl("add_vhost", vhost);
+        rabbitCtl("set_permissions", "-p", vhost, broker.getAdminUsername(), ".*", ".*", ".*");
+        var runner =
+                new ApplicationContextRunner()
+                        .withConfiguration(AutoConfigurations.of(RabbitAutoConfiguration.class))
+                        .withUserConfiguration(UsageTopology.class)
+                        .withPropertyValues(
+                                "spring.rabbitmq.host=" + broker.getHost(),
+                                "spring.rabbitmq.port=" + broker.getAmqpPort(),
+                                "spring.rabbitmq.username=" + broker.getAdminUsername(),
+                                "spring.rabbitmq.password=" + broker.getAdminPassword(),
+                                "spring.rabbitmq.virtual-host=" + vhost,
+                                "spring.rabbitmq.publisher-confirm-type=correlated",
+                                "spring.rabbitmq.publisher-returns=true",
+                                "spring.rabbitmq.template.mandatory=true");
+        var independent = new com.rabbitmq.client.ConnectionFactory();
+        independent.setHost(broker.getHost());
+        independent.setPort(broker.getAmqpPort());
+        independent.setUsername(broker.getAdminUsername());
+        independent.setPassword(broker.getAdminPassword());
+        independent.setVirtualHost(vhost);
+        try (var connection = independent.newConnection();
+                var channel = connection.createChannel()) {
+            String queue = UsageTopology.ANALYTICS;
+            Map<String, Object> classic = Map.of("x-queue-type", "classic");
+            channel.queueDeclare(queue, true, false, false, classic);
+            runner.run(
+                    ctx ->
+                            assertThat(ctx.getStartupFailure())
+                                    .hasStackTraceContaining("PRECONDITION_FAILED"));
+            channel.queueDelete(queue);
+            runner.run(
+                    ctx -> {
+                        assertThat(ctx).hasNotFailed();
+                        var template = ctx.getBean(RabbitTemplate.class);
+                        channel.queueDelete(queue);
+                        channel.queueDeclare(queue, true, false, false, classic);
+                        ctx.getBean(CachingConnectionFactory.class).resetConnection();
+                        // A failed declaration cannot leave a usable connection on the second send.
+                        for (int attempt = 0; attempt < 2; attempt++) {
+                            assertThatThrownBy(
+                                            () ->
+                                                    template.convertAndSend(
+                                                            UsageTopology.EXCHANGE,
+                                                            UsageTopology.ROUTING_KEY,
+                                                            "event"))
+                                    .hasStackTraceContaining("PRECONDITION_FAILED");
+                            assertThat(channel.messageCount(UsageTopology.BILLING)).isZero();
+                        }
+                        channel.queueDelete(queue);
+                        var confirmation = new CorrelationData();
+                        template.convertAndSend(
+                                UsageTopology.EXCHANGE,
+                                UsageTopology.ROUTING_KEY,
+                                "event",
+                                confirmation);
+                        assertThat(confirmation.getFuture().get(5, TimeUnit.SECONDS).isAck())
+                                .isTrue();
+                        for (String name : UsageTopology.QUEUES)
+                            assertThat(channel.messageCount(name)).isOne();
+                        for (String name : UsageTopology.QUEUES) {
+                            channel.queueUnbind(
+                                    name, UsageTopology.EXCHANGE, UsageTopology.ROUTING_KEY);
+                        }
+                        var unroutable = new CorrelationData();
+                        template.convertAndSend(
+                                UsageTopology.EXCHANGE,
+                                UsageTopology.ROUTING_KEY,
+                                "no routes",
+                                unroutable);
+                        assertThat(unroutable.getFuture().get(5, TimeUnit.SECONDS).isAck())
+                                .isTrue();
+                        assertThat(unroutable.getReturned()).isNotNull();
+                        assertThat(unroutable.getReturned().getReplyText()).isEqualTo("NO_ROUTE");
+                    });
+            runner.run(
+                    ctx -> {
+                        // Missing durable bindings must be restored by fresh startup before any
+                        // publish.
+                        assertThat(ctx).hasNotFailed();
+                        channel.confirmSelect();
+                        channel.basicPublish(
+                                UsageTopology.EXCHANGE, UsageTopology.ROUTING_KEY, null, FILLER);
+                        channel.waitForConfirmsOrDie(5000);
+                        for (String name : UsageTopology.QUEUES)
+                            assertThat(channel.messageCount(name)).isEqualTo(2);
+                    });
+        } finally {
+            rabbitCtl("delete_vhost", vhost);
+        }
     }
 
     @Test

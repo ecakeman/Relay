@@ -36,14 +36,6 @@ class UsagePublisher {
     }
 
     void publish(UsageOutbox.Claim claim) throws Exception {
-        // Mandatory returns detect zero routes. Ensure both fixed bindings exist before each send.
-        rabbit.execute(
-                channel -> {
-                    for (String queue : UsageTopology.QUEUES) {
-                        channel.queueBind(queue, UsageTopology.EXCHANGE, UsageTopology.ROUTING_KEY);
-                    }
-                    return null;
-                });
         var message =
                 MessageBuilder.withBody(claim.payload())
                         .setContentType(MessageProperties.CONTENT_TYPE_JSON)

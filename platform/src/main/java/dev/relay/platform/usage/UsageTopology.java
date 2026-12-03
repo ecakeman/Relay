@@ -7,6 +7,10 @@ import org.springframework.amqp.core.DirectExchange;
 import org.springframework.amqp.core.QueueBuilder;
 import org.springframework.amqp.core.TopicExchange;
 import org.springframework.amqp.rabbit.annotation.EnableRabbit;
+import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
+import org.springframework.amqp.rabbit.core.RabbitAdmin;
+import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.amqp.ConnectionFactoryCustomizer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -28,6 +32,44 @@ class UsageTopology {
     @Bean
     ConnectionFactoryCustomizer boundedChannelOperations() {
         return factory -> factory.setChannelRpcTimeout(3000);
+    }
+
+    @Bean
+    UsageRabbitAdmin usageRabbitAdmin(
+            CachingConnectionFactory factory,
+            @Value("${relay.usage.jobs-enabled:true}") boolean jobsEnabled,
+            @Value("${relay.usage.listeners-enabled:true}") boolean listenersEnabled) {
+        return new UsageRabbitAdmin(factory, jobsEnabled || listenersEnabled);
+    }
+
+    static final class UsageRabbitAdmin extends RabbitAdmin implements SmartInitializingSingleton {
+        private final CachingConnectionFactory factory;
+        private final boolean checkAtStartup;
+
+        UsageRabbitAdmin(CachingConnectionFactory factory, boolean checkAtStartup) {
+            super(factory);
+            this.factory = factory;
+            this.checkAtStartup = checkAtStartup;
+            setRetryTemplate(null);
+        }
+
+        @Override
+        public void afterSingletonsInstantiated() {
+            // RabbitAdmin's connection listener declares all resources before jobs/listeners start.
+            if (checkAtStartup) factory.createConnection().close();
+        }
+
+        @Override
+        public void initialize() {
+            try {
+                super.initialize();
+            } catch (RuntimeException failure) {
+                // The factory caches the physical connection before notifying its listeners.
+                // Discard a partially declared connection so all callers revalidate on reconnect.
+                factory.resetConnection();
+                throw failure;
+            }
+        }
     }
 
     @Bean

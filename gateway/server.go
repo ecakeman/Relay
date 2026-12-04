@@ -389,17 +389,17 @@ func writeUpstreamResponse(w http.ResponseWriter, resp *http.Response, o *native
 		}
 	}
 	stream := strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	httpFailure := resp.StatusCode < 200 || resp.StatusCode >= 300
+	if httpFailure && !stream {
+		return copyProtectedHTTPError(w, resp, o)
+	}
 	if stream {
 		w.Header().Set("X-Accel-Buffering", "no")
 	}
 	w.WriteHeader(resp.StatusCode)
-	httpFailure := resp.StatusCode < 200 || resp.StatusCode >= 300
 	if stream {
 		_ = http.NewResponseController(w).Flush()
 		return copyProtectedStream(w, resp.Body, o, httpFailure)
-	}
-	if httpFailure {
-		return copyProtectedHTTPError(w, resp.Body, o)
 	}
 	return copySuccessfulBody(w, resp.Body, o)
 }

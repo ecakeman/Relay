@@ -11,18 +11,24 @@ import (
 // an uninspectable response rather than forwarding an unverified fragment.
 const maxErrorBody = 256 << 10
 
-func copyProtectedHTTPError(w http.ResponseWriter, body io.Reader, o *nativeObserver) error {
-	data, err := io.ReadAll(io.LimitReader(body, maxErrorBody+1))
-	if err != nil || len(data) > maxErrorBody {
-		_, writeErr := w.Write(genericNativeError(o))
-		if err != nil {
-			return err
-		}
-		return writeErr
+func copyProtectedHTTPError(w http.ResponseWriter, resp *http.Response, o *nativeObserver) error {
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+	generic := readErr != nil || len(data) > maxErrorBody
+	if generic {
+		data = genericNativeError(o)
+	} else {
+		o.observe(data, "", false)
+		data, generic = inspectErrorData(data, o)
 	}
-	o.observe(data, "", false)
-	_, err = w.Write(protectErrorData(data, o))
-	return err
+	if generic {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, writeErr := w.Write(data)
+	if readErr != nil {
+		return readErr
+	}
+	return writeErr
 }
 
 func genericNativeError(o *nativeObserver) []byte {
@@ -41,6 +47,12 @@ func genericNativeError(o *nativeObserver) []byte {
 }
 
 func protectErrorData(data []byte, o *nativeObserver) []byte {
+	body, _ := inspectErrorData(data, o)
+	return body
+}
+
+// generic distinguishes a gateway-generated error from preserved or redacted upstream data.
+func inspectErrorData(data []byte, o *nativeObserver) (body []byte, generic bool) {
 	var value any
 	if json.Valid(data) {
 		dec := json.NewDecoder(bytes.NewReader(data))
@@ -51,19 +63,19 @@ func protectErrorData(data []byte, o *nativeObserver) []byte {
 			if updated, changed := redactErrorValue(value, o); changed || o.containsCredential(string(data)) || bytes.ContainsRune(data, '\\') {
 				clean, err := json.Marshal(updated)
 				if err != nil {
-					return genericNativeError(o)
+					return genericNativeError(o), true
 				}
-				return clean
+				return clean, false
 			}
-			return data
+			return data, false
 		}
 	}
 	trimmed := bytes.TrimSpace(data)
 	looksJSON := len(trimmed) > 0 && bytes.IndexByte([]byte(`{["`), trimmed[0]) >= 0
 	if looksJSON || o.containsCredential(string(data)) || bytes.ContainsRune(data, '\\') {
-		return genericNativeError(o)
+		return genericNativeError(o), true
 	}
-	return data
+	return data, false
 }
 
 func redactErrorValue(v any, o *nativeObserver) (any, bool) {

@@ -14,6 +14,50 @@ type privacyUpstream func(*http.Request) (*http.Response, error)
 
 func (send privacyUpstream) Do(r *http.Request) (*http.Response, error) { return send(r) }
 
+func TestHTTPErrorContentType(t *testing.T) {
+	const account = "fixture-0"
+	const generic = `{"error":{"type":"upstream_error","message":"Upstream error"}}`
+	const safeText = "temporarily unavailable\n"
+	const plain = "text/plain; charset=utf-8"
+	const problem = "application/problem+json"
+	const sse = "text/event-stream; charset=utf-8"
+	for _, tc := range []struct {
+		name, upstreamType, body, wantType, wantBody string
+		readErr                                      bool
+	}{
+		{"HTML echoes account key", "text/html", "<p>" + account + "</p>", "application/json", generic, false},
+		{"oversized plain text", "text/plain", strings.Repeat("x", maxErrorBody+1), "application/json", generic, false},
+		{"unreadable plain text", plain, "partial", "application/json", generic, true},
+		{"safe plain text", plain, safeText, plain, safeText, false},
+		{"upstream body equals fallback", plain, generic, plain, generic, false},
+		{"redacted provider JSON", problem, `{"error":{"message":"` + account + `"}}`, problem, `{"error":{"message":""}}`, false},
+		{"SSE generic error", sse, "event: error\ndata: " + account + "\n\n", sse, "event: error\ndata: " + generic + "\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _ := testGateway(t, "http://mock.invalid", 1)
+			g.httpClient = privacyUpstream(func(*http.Request) (*http.Response, error) {
+				var body io.Reader = strings.NewReader(tc.body)
+				if tc.readErr {
+					body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
+				}
+				return &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{"Content-Type": {tc.upstreamType}}, Body: io.NopCloser(body)}, nil
+			})
+			w := invoke(g.handler(), "/v1/chat/completions", `{"model":"model"}`, nil)
+			resp := w.Result()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Errorf("status = %d, want 500", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Content-Type"); got != tc.wantType {
+				t.Errorf("Content-Type = %q, want %q", got, tc.wantType)
+			}
+			if w.Body.String() != tc.wantBody {
+				t.Error("unexpected response body")
+			}
+		})
+	}
+}
+
 func TestResponsePrivacyAtGateway(t *testing.T) {
 	const account = "fixture-0"
 	const caller = "relay-test-key"

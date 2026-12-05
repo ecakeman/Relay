@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/segmentio/kafka-go"
 )
@@ -26,6 +27,7 @@ func env(name, fallback string) string {
 }
 
 func run() error {
+	gin.SetMode(gin.ReleaseMode)
 	key, err := newAEAD(os.Getenv("RELAY_MASTER_KEY"))
 	if err != nil {
 		return err

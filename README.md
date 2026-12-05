@@ -36,6 +36,7 @@ unset RELAY_KEY
 | 位置 | 内容 |
 | --- | --- |
 | [架构与技术决策](docs/architecture.md) | 数据所有权、加权路由、并发租约、原生协议、持久化和恢复 |
+| [Go 网关 Gin 改造边界](docs/gin-migration.md) | 路由与流式兼容要求、实施范围和迁移验证 |
 | [HTTP 与 Kafka 契约](contracts/relay.md) | 管理与模型端点、分页和权限、事件字段与用量口径 |
 | [数据库初始化](platform/src/main/resources/db/migration/) | Flyway 迁移、业务关系、索引和版本记录 |
 | [验证与实施报告](docs/verification.md) | 实际运行结果、复跑方法与验证边界 |

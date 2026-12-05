@@ -28,7 +28,9 @@ type modelInput struct {
 
 func parseInput(w http.ResponseWriter, r *http.Request, op operation) (modelInput, error) {
 	var in modelInput
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
+	// MaxBytesReader needs the original net/http writer to mark oversized
+	// HTTP/1 requests for connection close; that hook is a private interface.
+	b, err := io.ReadAll(http.MaxBytesReader(unwrapResponseWriter(w), r.Body, 32<<20))
 	if err != nil {
 		return in, err
 	}
@@ -115,9 +117,8 @@ func localError(w http.ResponseWriter, protocol string, status int, code string)
 }
 
 func (g *gateway) handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	routes := []httpRoute{{http.MethodGet, "/healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) }}}
+	routes = append(routes, httpRoute{http.MethodGet, "/readyz", func(w http.ResponseWriter, r *http.Request) {
 		v := g.view.Load()
 		status := g.journal.status()
 		code := 200
@@ -131,8 +132,8 @@ func (g *gateway) handler() http.Handler {
 			state = "not_ready"
 		}
 		writeJSON(w, code, map[string]any{"status": state, "version": version, "instance_id": g.instance, "boot_id": g.journal.boot.BootID, "journal": status})
-	})
-	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
+	}})
+	routes = append(routes, httpRoute{http.MethodGet, "/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Relay-Request-Id", uuid.NewString())
 		view := g.view.Load()
 		if view == nil {
@@ -148,11 +149,11 @@ func (g *gateway) handler() http.Handler {
 			rows = append(rows, map[string]any{"id": name, "object": "model", "created": 0, "owned_by": "relay"})
 		}
 		writeJSON(w, 200, map[string]any{"object": "list", "data": rows})
-	})
+	}})
 	for _, op := range []operation{{"chat", "generate", "/chat/completions"}, {"responses", "generate", "/responses"}, {"messages", "generate", "/messages"}, {"messages", "count_tokens", "/messages/count_tokens"}} {
-		mux.HandleFunc("POST /v1"+op.suffix, func(w http.ResponseWriter, r *http.Request) { g.serveModel(w, r, op) })
+		routes = append(routes, httpRoute{http.MethodPost, "/v1" + op.suffix, func(w http.ResponseWriter, r *http.Request) { g.serveModel(w, r, op) }})
 	}
-	return mux
+	return newHTTPRouter(routes)
 }
 
 func (g *gateway) serveModel(w http.ResponseWriter, r *http.Request, op operation) {
